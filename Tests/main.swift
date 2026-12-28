@@ -33,6 +33,21 @@ func home(_ store: Pins) -> [Section] {
 precondition(home(pins).isEmpty)
 let folder = FileSearch.entry(path: root + "/Fixture Folder", isFolder: true, scope: .all)!
 let other = FileSearch.entry(path: root + "/Other/Fixture Folder", isFolder: true, scope: .all)!
+// A nested namesake can be the only Spotlight hit, even for an exact match.
+let nested = FileSearch.entry(path: root + "/Other/fixture folder", isFolder: true, scope: .all)!
+let folderCatalog = AppCatalog(homeFolders: [folder])
+func folderSearch(_ matches: [Entry], scope: Scope = .all, text: String = "\"fixture folder") -> [Entry] {
+    Search.sections(query: SearchQuery(text), scope: scope, catalog: folderCatalog,
+                    matches: matches, pins: pins).flatMap(\.entries)
+}
+precondition(folderSearch([], text: "").isEmpty)
+precondition(folderSearch([], scope: .folders, text: "").isEmpty)
+precondition(folderSearch([], scope: .files).isEmpty)
+precondition(folderSearch([]) == [folder])
+precondition(folderSearch([nested]) == [folder, nested])
+pins.toggle(nested)
+precondition(folderSearch([nested, folder], scope: .folders) == [folder, nested])
+pins.toggle(nested)
 pins.toggle(sample)
 precondition(home(pins).isEmpty)
 pins.toggle(folder)

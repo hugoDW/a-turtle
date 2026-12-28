@@ -109,6 +109,11 @@ enum Search {
             return scored.sorted { a, b in
                 if a.1 != b.1 { return a.1 < b.1 }
                 if a.0.name.count != b.0.name.count { return a.0.name.count < b.0.name.count }
+                if case .folder(let left) = a.0.destination, case .folder(let right) = b.0.destination {
+                    let order = normalized(a.0.name).localizedStandardCompare(normalized(b.0.name))
+                    if order != .orderedSame { return order == .orderedAscending }
+                    return left.pathComponents.count < right.pathComponents.count
+                }
                 return a.0.name.localizedStandardCompare(b.0.name) == .orderedAscending
             }.map(\.0)
         }
@@ -121,13 +126,13 @@ enum Search {
         } else {
             if scope == .all && !query.finder { section("Results", ranked(catalog.all)) }
             if scope != .files {
-                let pinned = pins.folders
-                let paths = Set(pinned.map { $0.destination.url.path })
-                let folders = matches.filter {
+                let local = query.shouldSearchFiles(in: scope) ? catalog.homeFolders : []
+                var paths = Set<String>()
+                let folders = (pins.folders + local + matches).filter {
                     guard case .folder(let url) = $0.destination else { return false }
-                    return !paths.contains(url.path)
+                    return paths.insert(url.path).inserted
                 }
-                section("Folders", ranked(pinned + folders))
+                section("Folders", ranked(folders))
             }
             if scope != .folders {
                 section("Files", ranked(matches.filter {
@@ -187,6 +192,13 @@ final class FileSearch: NSObject {
             cancel()
             done?([], false)
         }
+    }
+
+    static let folderKeys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
+
+    static func isPlainFolder(_ url: URL) -> Bool {
+        guard let info = try? url.resourceValues(forKeys: folderKeys) else { return false }
+        return info.isDirectory == true && info.isPackage == false && info.isSymbolicLink == false
     }
 
     static func entry(path: String, isFolder: Bool, scope: Scope) -> Entry? {

@@ -317,9 +317,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                 if let error { DispatchQueue.main.async { NSApp.presentError(error) } }
             }
         case .folder(let url):
-            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
-            guard let info = try? url.resourceValues(forKeys: keys), info.isDirectory == true,
-                  info.isPackage == false, info.isSymbolicLink == false else { reveal(); return }
+            guard FileSearch.isPlainFolder(url) else { reveal(); return }
             hide()
             if !NSWorkspace.shared.open(url) { NSSound.beep() }
         case .file: reveal()

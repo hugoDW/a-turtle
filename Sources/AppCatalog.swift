@@ -2,9 +2,11 @@ import AppKit
 
 struct AppCatalog {
     let all: [Entry]
+    let homeFolders: [Entry]
 
-    init(_ apps: [Entry] = []) {
+    init(_ apps: [Entry] = [], homeFolders: [Entry] = []) {
         all = apps.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+        self.homeFolders = homeFolders
     }
 
     static func load() -> AppCatalog {
@@ -45,6 +47,13 @@ struct AppCatalog {
         for folder in manager.urls(for: .applicationDirectory, in: domains) {
             collect(folder, depth: 2)
         }
-        return AppCatalog(results)
+        // Spotlight can omit top-level folders. Check just the home directory on this background scan.
+        let children = (try? manager.contentsOfDirectory(at: Search.home,
+            includingPropertiesForKeys: Array(FileSearch.folderKeys), options: [.skipsHiddenFiles])) ?? []
+        let folders = children.compactMap { url -> Entry? in
+            guard FileSearch.isPlainFolder(url) else { return nil }
+            return FileSearch.entry(path: url.path, isFolder: true, scope: .folders)
+        }
+        return AppCatalog(results, homeFolders: folders)
     }
 }
