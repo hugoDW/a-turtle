@@ -23,7 +23,8 @@ Right-click the menu bar turtle to change the theme, enable **Start at Login**, 
 | `/` | Browse a folder with `"downloads/` or search inside it with `"downloads/invoice` |
 | ↑ ↓ | Select a result |
 | Return | Open an app or folder, or reveal a file in Finder |
-| Tab | Switch filters |
+| Tab | Complete the selected folder and add `/`, or switch filters |
+| Shift Tab | Cycle filters backward |
 | ⌘ P | Pin or unpin the selected app or folder |
 | ⌘ K | Show actions |
 | Esc | Close search |

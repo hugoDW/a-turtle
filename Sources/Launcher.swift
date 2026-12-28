@@ -308,6 +308,22 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         }
     }
 
+    private func completeFolder(_ url: URL) {
+        // Use the selected path so equally named folders stay distinct.
+        let path = url.pathComponents.dropFirst(Search.home.pathComponents.count).joined(separator: "/")
+        let prefix = query.directory?.first == "~" ? "\"~/" : "\""
+        let value = prefix + path + "/"
+        finderScope = .all
+        if let editor = input.currentEditor() as? NSTextView {
+            editor.insertText(value, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        } else {
+            input.stringValue = value
+            refresh()
+            focus()
+        }
+        input.currentEditor()?.selectedRange = NSRange(location: value.utf16.count, length: 0)
+    }
+
     private func handle(_ event: NSEvent) -> Bool {
         if (input.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
@@ -334,19 +350,19 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             return true
         }
         if event.keyCode == 48, flags == [] || flags == .shift {
-            changeScope(scope.next(backward: flags == .shift, finder: query.finder))
+            if flags.isEmpty, case .folder(let url) = current?.destination {
+                completeFolder(url)
+            } else {
+                changeScope(scope.next(backward: flags == .shift, finder: query.finder))
+            }
             return true
         }
-        // Keep the selected folder unambiguous when multiple results have the same name.
         if query.finder, event.characters == "/", !query.term.isEmpty,
            let current, case .folder(let url) = current.destination,
            let editor = input.currentEditor() as? NSTextView,
            editor.selectedRange() == NSRange(location: editor.string.utf16.count, length: 0) {
-            let path = url.pathComponents.dropFirst(Search.home.pathComponents.count).joined(separator: "/")
-            if Search.normalized(path) != Search.normalized(query.text) {
-                editor.insertText("\"" + path + "/", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
-                return true
-            }
+            completeFolder(url)
+            return true
         }
         guard flags.isEmpty else { return false }
         switch event.keyCode {
