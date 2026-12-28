@@ -32,6 +32,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var catalog = AppCatalog()
     private let pins: Pins
     private var files: [Entry] = []
+    private var folder: FolderListing?
     private let search = FileSearch()
     private var busy = false
     private var failed = false
@@ -116,6 +117,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         panel.orderOut(nil)
         search.cancel()
         files = []
+        folder = nil
         input.stringValue = ""
         query = SearchQuery("")
         normalScope = .all
@@ -156,7 +158,9 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     private func refresh() {
-        query = SearchQuery(input.stringValue)
+        let next = SearchQuery(input.stringValue)
+        if next.directory != query.directory { folder = nil }
+        query = next
         if !query.finder { finderScope = .all }
         let target = query.finder ? "Finder" : "Turtle"
         input.setAccessibilityLabel("Search " + target + ", " + scope.rawValue)
@@ -164,6 +168,25 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         files = []
         busy = query.shouldSearchFiles(in: scope)
         failed = false
+        if let parts = query.directory {
+            if let folder {
+                showContents(folder)
+            } else {
+                render()
+                search.browse(parts, candidates: pins.folders) { [weak self] listing in
+                    guard let self else { return }
+                    guard let listing else {
+                        self.busy = false
+                        self.failed = true
+                        self.render()
+                        return
+                    }
+                    self.folder = listing
+                    self.showContents(listing)
+                }
+            }
+            return
+        }
         render()
         guard busy else { return }
         search.find(query.text, scope: scope) { [weak self] matches, ok in
@@ -171,6 +194,20 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             self.files = matches
             self.busy = false
             self.failed = !ok
+            self.render(preserving: true)
+        }
+    }
+
+    private func showContents(_ folder: FolderListing) {
+        files = folder.entries
+        busy = !query.term.isEmpty
+        render()
+        guard busy else { return }
+        search.find(query.term, scope: scope, in: folder.url) { [weak self] hits, _ in
+            guard let self else { return }
+            // Direct children are already present, including items Spotlight hasn't indexed.
+            self.files += hits.filter { $0.destination.url.deletingLastPathComponent().path != folder.url.path }
+            self.busy = false
             self.render(preserving: true)
         }
     }
@@ -237,7 +274,10 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                 empty.message = "Type a file or folder name to search Finder."
             } else if home { empty.message = "Select an app or folder and press ⌘P to pin it here." }
             else if busy { empty.message = "Searching…" }
-            else if failed { empty.message = "Spotlight search is unavailable" }
+            else if failed { empty.message = query.directory == nil ? "Spotlight search is unavailable" : "Folder not found or unavailable" }
+            else if query.directory != nil && query.term.isEmpty && scope == .all {
+                empty.message = "No visible items in this folder"
+            }
             else if (scope == .files || scope == .folders) && !query.shouldSearchFiles(in: scope) {
                 empty.message = "Type at least two characters to find " + scope.rawValue.lowercased()
             } else { empty.message = scope == .all ? "No matching results" : "No matching " + scope.rawValue.lowercased() }
@@ -296,6 +336,17 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if event.keyCode == 48, flags == [] || flags == .shift {
             changeScope(scope.next(backward: flags == .shift, finder: query.finder))
             return true
+        }
+        // Keep the selected folder unambiguous when multiple results have the same name.
+        if query.finder, event.characters == "/", !query.term.isEmpty,
+           let current, case .folder(let url) = current.destination,
+           let editor = input.currentEditor() as? NSTextView,
+           editor.selectedRange() == NSRange(location: editor.string.utf16.count, length: 0) {
+            let path = url.pathComponents.dropFirst(Search.home.pathComponents.count).joined(separator: "/")
+            if Search.normalized(path) != Search.normalized(query.text) {
+                editor.insertText("\"" + path + "/", replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+                return true
+            }
         }
         guard flags.isEmpty else { return false }
         switch event.keyCode {

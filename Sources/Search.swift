@@ -13,6 +13,8 @@ enum Scope: String, CaseIterable {
 struct SearchQuery {
     let text: String
     let finder: Bool
+    let directory: [String]?
+    let term: String
 
     init(_ input: String) {
         var value = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -23,6 +25,13 @@ struct SearchQuery {
             if let last = value.last, quotes.contains(last) { value.removeLast() }
         }
         text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if finder, let slash = text.lastIndex(of: "/") {
+            directory = text[..<slash].split(separator: "/").map(String.init)
+            term = String(text[text.index(after: slash)...])
+        } else {
+            directory = nil
+            term = text
+        }
     }
 
     func shouldSearchFiles(in scope: Scope) -> Bool {
@@ -94,14 +103,19 @@ enum Search {
 
     static func sections(query: SearchQuery, scope: Scope, catalog: AppCatalog, matches: [Entry],
                          pins: Pins) -> [Section] {
-        let term = normalized(query.text)
-        if query.finder && term.isEmpty { return [] }
+        let term = normalized(query.term)
+        if query.finder && query.text.isEmpty { return [] }
         var output: [Section] = []
         func section(_ title: String, _ items: [Entry]) {
-            if !items.isEmpty { output.append(Section(title: title, entries: items)) }
+            guard !items.isEmpty else { return }
+            let visible = query.directory == nil ? items : Array(items.prefix(100))
+            output.append(Section(title: title, entries: visible))
         }
         func ranked(_ items: [Entry]) -> [Entry] {
-            guard !term.isEmpty else { return items }
+            if term.isEmpty {
+                guard query.directory != nil else { return items }
+                return items.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            }
             let scored: [(Entry, Int)] = items.compactMap { item in
                 guard let rank = score(item, term) else { return nil }
                 return (item, rank)
@@ -118,7 +132,8 @@ enum Search {
             }.map(\.0)
         }
 
-        if term.isEmpty && scope == .all {
+        let browsing = query.directory != nil
+        if !browsing && term.isEmpty && scope == .all {
             section("Applications", pins.applications(in: catalog))
             section("Folders", pins.folders)
         } else if scope == .apps {
@@ -126,9 +141,11 @@ enum Search {
         } else {
             if scope == .all && !query.finder { section("Results", ranked(catalog.all)) }
             if scope != .files {
-                let local = query.shouldSearchFiles(in: scope) ? catalog.homeFolders : []
+                // Scoped results must never include unrelated pins or home folders.
+                let local = !browsing && query.shouldSearchFiles(in: scope) ? catalog.homeFolders : []
+                let pinned = browsing ? [] : pins.folders
                 var paths = Set<String>()
-                let folders = (pins.folders + local + matches).filter {
+                let folders = (pinned + local + matches).filter {
                     guard case .folder(let url) = $0.destination else { return false }
                     return paths.insert(url.path).inserted
                 }
@@ -149,10 +166,14 @@ enum Search {
 final class FileSearch: NSObject {
     private var query: NSMetadataQuery?
     private var pending: DispatchWorkItem?
+    private var listing: Task<Void, Never>?
+    private var root = Search.home
     private var scope = Scope.all
     private var completion: (([Entry], Bool) -> Void)?
 
     func cancel() {
+        listing?.cancel()
+        listing = nil
         pending?.cancel()
         pending = nil
         if let query {
@@ -163,20 +184,53 @@ final class FileSearch: NSObject {
         completion = nil
     }
 
-    func find(_ text: String, scope: Scope, completion: @escaping ([Entry], Bool) -> Void) {
+    func browse(_ parts: [String], candidates: [Entry],
+                completion: @escaping (FolderListing?) -> Void) {
         cancel()
+        listing = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(65))
+                let result = try FolderListing.read(parts)
+                await MainActor.run {
+                    if !Task.isCancelled { completion(result) }
+                }
+            } catch FolderListing.Failure.unknownRoot(let local) {
+                await MainActor.run { [weak self] in
+                    guard !Task.isCancelled, let first = parts.first else { return }
+                    self?.find(first, scope: .folders, exact: true) { [weak self] hits, _ in
+                        guard let url = FolderListing.resolve(first, candidates: local + candidates + hits) else {
+                            completion(nil)
+                            return
+                        }
+                        let relative = url.pathComponents.dropFirst(Search.home.pathComponents.count)
+                        self?.browse(["~"] + relative + parts.dropFirst(), candidates: [], completion: completion)
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    if !Task.isCancelled { completion(nil) }
+                }
+            }
+        }
+    }
+
+    func find(_ text: String, scope: Scope, in folder: URL = Search.home, exact: Bool = false,
+              completion: @escaping ([Entry], Bool) -> Void) {
+        cancel()
+        root = folder
         self.scope = scope
         self.completion = completion
-        let task = DispatchWorkItem { [weak self] in self?.start(text) }
+        let task = DispatchWorkItem { [weak self] in self?.start(text, exact: exact) }
         pending = task
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: task)
     }
 
-    private func start(_ text: String) {
+    private func start(_ text: String, exact: Bool) {
         let search = NSMetadataQuery()
         query = search
-        search.searchScopes = [Search.home]
-        var predicates = [NSPredicate(format: "%K CONTAINS[cd] %@", NSMetadataItemFSNameKey, text)]
+        search.searchScopes = [root]
+        let format = exact ? "%K ==[cd] %@" : "%K CONTAINS[cd] %@"
+        var predicates = [NSPredicate(format: format, NSMetadataItemFSNameKey, text)]
         if scope == .folders {
             predicates.append(NSPredicate(format: "%K == %@", NSMetadataItemContentTypeKey, "public.folder"))
         } else if scope == .files {
@@ -201,8 +255,15 @@ final class FileSearch: NSObject {
         return info.isDirectory == true && info.isPackage == false && info.isSymbolicLink == false
     }
 
-    static func entry(path: String, isFolder: Bool, scope: Scope) -> Entry? {
-        let prefix = Search.home.path + "/"
+    static func homeFolders(in children: [URL], home: URL = Search.home) -> [Entry] {
+        children.compactMap { url in
+            guard isPlainFolder(url) else { return nil }
+            return entry(path: url.path, isFolder: true, scope: .folders, home: home)
+        }
+    }
+
+    static func entry(path: String, isFolder: Bool, scope: Scope, home: URL = Search.home) -> Entry? {
+        let prefix = home.path + "/"
         guard path.hasPrefix(prefix), scope != .apps,
               !(isFolder && scope == .files), !(!isFolder && scope == .folders) else { return nil }
         let pieces = path.dropFirst(prefix.count).split(separator: "/")
@@ -217,9 +278,11 @@ final class FileSearch: NSObject {
         guard let query, note.object as? NSMetadataQuery === query else { return }
         query.disableUpdates()
         var entries: [Entry] = []
+        let prefix = root.path + "/"
         for i in 0..<min(query.resultCount, 2000) {
             guard let metadata = query.result(at: i) as? NSMetadataItem,
                   let path = metadata.value(forAttribute: NSMetadataItemPathKey) as? String,
+                  path.hasPrefix(prefix),
                   let type = metadata.value(forAttribute: NSMetadataItemContentTypeKey) as? String,
                   let item = Self.entry(path: path, isFolder: type == "public.folder", scope: scope) else { continue }
             entries.append(item)

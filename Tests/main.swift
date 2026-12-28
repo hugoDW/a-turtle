@@ -85,6 +85,60 @@ let finderResults = Search.sections(query: quoted, scope: .all, catalog: sampleC
                                     matches: [matchingFile, folder], pins: pins)
 precondition(finderResults.flatMap(\.entries) == [folder, matchingFile])
 precondition(Scope.all.next(backward: false, finder: true) == .files)
+// Folder search is isolated from pins and handles spaces, subfolders and an empty final term.
+let browse = SearchQuery("\"My Projects/")
+precondition(browse.directory == ["My Projects"] && browse.term.isEmpty)
+let inside = SearchQuery("“my projects/Design Files/summary”")
+precondition(inside.directory == ["my projects", "Design Files"] && inside.term == "summary")
+precondition(SearchQuery("My Projects/").directory == nil)
+precondition(FolderListing.resolve("Fixtre Folder", candidates: [folder]) == folder.destination.url)
+precondition(FolderListing.resolve("Fixtre Folder", candidates: [folder, other]) == nil)
+precondition(FolderListing.resolve("fixture folder", candidates: [other, folder]) == folder.destination.url)
+
+func checkListing() throws {
+    let manager = FileManager.default
+    let base = URL(fileURLWithPath: manager.currentDirectoryPath).appendingPathComponent(".build/" + UUID().uuidString)
+    let project = base.appendingPathComponent("My Projects")
+    let design = project.appendingPathComponent("Design Files")
+    try manager.createDirectory(at: design, withIntermediateDirectories: true)
+    defer { try? manager.removeItem(at: base) }
+    for name in [".hidden", "Library", "Test.app", "Empty", "Downloads"] {
+        try manager.createDirectory(at: base.appendingPathComponent(name), withIntermediateDirectories: false)
+    }
+    // A pasted query can arrive before AppCatalog.load() finishes.
+    let typo = SearchQuery("\"dowloads/")
+    do {
+        _ = try FolderListing.read(typo.directory!, home: base)
+        preconditionFailure("Expected a missing folder name")
+    } catch FolderListing.Failure.unknownRoot(let local) {
+        let resolved = FolderListing.resolve(typo.directory![0], candidates: local)
+        precondition(resolved?.lastPathComponent == "Downloads")
+    }
+    try manager.createSymbolicLink(at: project.appendingPathComponent("Link"), withDestinationURL: base)
+    try Data().write(to: design.appendingPathComponent("Summary.pdf"))
+    try Data().write(to: design.appendingPathComponent("Other.pdf"))
+    try Data().write(to: project.appendingPathComponent("Read me.txt"))
+    try Data().write(to: project.appendingPathComponent(".private"))
+    let listing = try FolderListing.read(browse.directory!, home: base)
+    let nested = try FolderListing.read(inside.directory!, home: base)
+    let empty = try FolderListing.read(["~", "empty"], home: base)
+    precondition(empty.entries.isEmpty)
+    for path in [[".."], [".hidden"], ["library"], ["test.app"], ["missing"], ["my projects", "Link"]] {
+        precondition((try? FolderListing.read(path, home: base)) == nil)
+    }
+    pins.toggle(folder)
+    defer { pins.toggle(folder) }
+    func results(_ request: SearchQuery, _ listing: FolderListing, scope: Scope = .all) -> [String] {
+        Search.sections(query: request, scope: scope, catalog: folderCatalog, matches: listing.entries,
+                        pins: pins).flatMap(\.entries).map(\.name)
+    }
+    precondition(results(browse, listing) == ["Design Files", "Read me.txt"])
+    precondition(results(browse, listing, scope: .files) == ["Read me.txt"])
+    precondition(results(browse, listing, scope: .folders) == ["Design Files"])
+    precondition(results(inside, nested) == ["Summary.pdf"])
+    precondition(results(browse, empty).isEmpty)
+}
+try checkListing()
 let launcher = Launcher(pins: pins)
 launcher.setCatalog(installed)
 let panel = launcher.panel
@@ -179,6 +233,22 @@ try snapshot("query")
 precondition(rows().first?.entry == fixtures[0])
 press(53)
 precondition(input.stringValue.isEmpty && rows().isEmpty)
+// Exercise asynchronous navigation when this checkout is in the user's searchable home.
+let checkout = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+if FileSearch.entry(path: checkout.path, isFolder: true, scope: .all) != nil {
+    let path = checkout.path.dropFirst(root.count + 1)
+    typeQuery("\"~/\(path)/Tests/")
+    typeQuery("\"~/\(path)/Sources/")
+    let deadline = Date().addingTimeInterval(5)
+    while rows().isEmpty && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    precondition(rows().contains { $0.entry?.name == "Search.swift" })
+    typeQuery("\"~/\(path)/Sources/launcher")
+    precondition(rows().map { $0.entry!.name } == ["Launcher.swift"])
+    typeQuery("")
+    precondition(rows().isEmpty)
+}
 // Wait past the debounce so the actual Spotlight query starts. A sandbox can
 // deny the query, but even then macOS validates its predicate before returning.
 let fileSearch = FileSearch()

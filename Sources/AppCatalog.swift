@@ -50,10 +50,6 @@ struct AppCatalog {
         // Spotlight can omit top-level folders. Check just the home directory on this background scan.
         let children = (try? manager.contentsOfDirectory(at: Search.home,
             includingPropertiesForKeys: Array(FileSearch.folderKeys), options: [.skipsHiddenFiles])) ?? []
-        let folders = children.compactMap { url -> Entry? in
-            guard FileSearch.isPlainFolder(url) else { return nil }
-            return FileSearch.entry(path: url.path, isFolder: true, scope: .folders)
-        }
-        return AppCatalog(results, homeFolders: folders)
+        return AppCatalog(results, homeFolders: FileSearch.homeFolders(in: children))
     }
 }

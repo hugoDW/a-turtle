@@ -2,5 +2,5 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p .build/modules
-swiftc -module-cache-path .build/modules Sources/{AppCatalog,Launcher,Pins,Search,Pixel,Views}.swift Tests/main.swift -o .build/tests
+swiftc -module-cache-path .build/modules Sources/{AppCatalog,FolderSearch,Launcher,Pins,Search,Pixel,Views}.swift Tests/main.swift -o .build/tests
 .build/tests "$@"
