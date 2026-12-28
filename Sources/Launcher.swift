@@ -27,6 +27,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var index = 0
     private var current: Entry? { rows.indices.contains(index) ? rows[index].entry : nil }
     private var catalog = AppCatalog()
+    private let recent: RecentApps
     private var files: [Entry] = []
     private let search = FileSearch()
     private var busy = false
@@ -36,7 +37,8 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     var onShortcutChange: ((Int) -> Void)?
     var shortcutOptions: [String] = []
 
-    override init() {
+    init(recent: RecentApps = RecentApps()) {
+        self.recent = recent
         panel = Panel(contentRect: surface.bounds, styleMask: [.borderless, .nonactivatingPanel],
                       backing: .buffered, defer: false)
         super.init()
@@ -169,7 +171,8 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private func render(preserving: Bool = false) {
         let old = preserving ? current : nil
         let offset = preserving ? scroll.contentView.bounds.origin.y : 0
-        let groups = Search.sections(text: input.stringValue, scope: scope, catalog: catalog, matches: files)
+        let groups = Search.sections(text: input.stringValue, scope: scope, catalog: catalog, matches: files,
+                                     recentIDs: recent.ids)
         let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
         rows = []
         list.subviews = []
@@ -280,9 +283,15 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         guard let entry = current else { return }
         switch entry.destination {
         case .application(let url):
+            let fromSearch = !Search.normalized(input.stringValue).isEmpty
             hide()
-            NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, error in
-                if let error { DispatchQueue.main.async { NSApp.presentError(error) } }
+            NSWorkspace.shared.openApplication(at: url, configuration: .init()) { [weak self] app, error in
+                DispatchQueue.main.async {
+                    if let error { NSApp.presentError(error); return }
+                    guard let self, app != nil else { return }
+                    self.recent.record(entry, fromSearch: fromSearch)
+                    if self.panel.isVisible { self.render(preserving: true) }
+                }
             }
         case .folder(let url):
             let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
@@ -357,6 +366,12 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             menu.add(title, checked: title == shortcut) { [weak self] in self?.onShortcutChange?(i) }
         }
         menu.addItem(.separator())
+        if !recent.ids.isEmpty {
+            menu.add("Clear Recent Applications") { [weak self] in
+                self?.recent.clear()
+                self?.render()
+            }
+        }
         let service = SMAppService.mainApp
         let title = service.status == .requiresApproval ? "Approve Start at Login…" : "Start at Login"
         menu.add(title, checked: service.status == .enabled) {

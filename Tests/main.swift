@@ -17,27 +17,38 @@ precondition(FileSearch.entry(path: root + "/Documents/Test.txt", isFolder: fals
 // Synthetic app fixtures keep tests independent of the developer's installed apps.
 let fixtures = (1...7).map { number in
     let name = "Fixture \(number)"
-    return Entry(name, .application(FileManager.default.temporaryDirectory.appendingPathComponent(name + ".app")))
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".app")
+    return Entry(name, .application(url), bundleID: "test.fixture.\(number)")
 }
-let dates = [nil, nil, Date(timeIntervalSince1970: 2), Date(timeIntervalSince1970: 1), nil, nil, nil]
-let counts = [0, 0, 12, 12, 0, 15, 2]
-let sampleCatalog = AppCatalog(fixtures.reversed()) { url in
-    let i = fixtures.firstIndex { $0.destination.url == url }!
-    return AppCatalog.Usage(count: counts[i], lastUsed: dates[i], running: i == 4)
+let sampleCatalog = AppCatalog(fixtures.reversed())
+let suite = "tests." + UUID().uuidString
+let defaults = UserDefaults(suiteName: suite)!
+defer { defaults.removePersistentDomain(forName: suite) }
+let history = RecentApps(defaults: defaults)
+func homeApps(_ catalog: AppCatalog) -> [Entry] {
+    Search.sections(text: "", scope: .all, catalog: catalog, matches: [], recentIDs: history.ids)
+        .first { $0.title == "Applications" }?.entries ?? []
 }
-let expected = [5, 2, 3, 6, 4].map { fixtures[$0] }
-precondition(sampleCatalog.suggestions == expected)
-precondition(AppCatalog(fixtures.reversed()).suggestions == Array(fixtures.prefix(5)))
-precondition(AppCatalog([fixtures[0]]).suggestions == [fixtures[0]])
-precondition(AppCatalog().suggestions.isEmpty)
-let sections = Search.sections(text: "", scope: .all, catalog: sampleCatalog, matches: [])
-precondition(sections.first?.entries == expected)
+precondition(homeApps(sampleCatalog).isEmpty)
+history.record(fixtures[0], fromSearch: false)
+history.record(sample, fromSearch: true)
+precondition(history.ids.isEmpty)
+for entry in fixtures { history.record(entry, fromSearch: true) }
+history.record(fixtures[3], fromSearch: true)
+history.record(fixtures[5], fromSearch: false)
+let expected = [3, 6, 5, 4, 2].map { fixtures[$0] }
+precondition(homeApps(sampleCatalog) == expected)
+precondition(RecentApps(defaults: defaults).ids == expected.compactMap(\.bundleID))
+precondition(homeApps(AppCatalog([fixtures[5]])) == [fixtures[5]])
+precondition(homeApps(AppCatalog()).isEmpty)
+history.clear()
+precondition(homeApps(sampleCatalog).isEmpty)
 let filtered = Search.sections(text: "  fÍxture 1 ", scope: .apps, catalog: sampleCatalog, matches: [sample])
 precondition(filtered.first?.entries == [fixtures[0]])
 precondition(Search.sections(text: "report", scope: .all, catalog: AppCatalog(), matches: [sample]).first?.entries == [sample])
 precondition(Scope.all.next(backward: true) == .actions)
 precondition(Scope.all.next(backward: false) == .apps)
-let launcher = Launcher()
+let launcher = Launcher(recent: history)
 launcher.setCatalog(installed)
 let panel = launcher.panel
 let view = panel.contentView!
@@ -60,7 +71,16 @@ func snapshot(_ name: String) throws {
 }
 launcher.chooseTheme(.dark, save: false)
 precondition(rows().first?.selected == true)
-precondition(rows().prefix(installed.suggestions.count).map { $0.entry! } == installed.suggestions)
+precondition(!rows().contains { $0.entry.destination.category == "Application" })
+history.record(fixtures[1], fromSearch: true)
+launcher.setCatalog(sampleCatalog)
+launcher.chooseTheme(.dark, save: false)
+precondition(rows().first?.entry == fixtures[1])
+let clear = launcher.settingsMenu().item(withTitle: "Clear Recent Applications")!
+precondition(NSApp.sendAction(clear.action!, to: clear.target, from: clear))
+precondition(history.ids.isEmpty)
+launcher.setCatalog(installed)
+launcher.chooseTheme(.dark, save: false)
 precondition(!view.subviews.contains { $0 is NSButton })
 precondition(input.frame.maxX > view.bounds.maxX - 30)
 precondition(launcher.settingsMenu().items.contains { $0.title.contains("Start at Login") })
@@ -85,4 +105,31 @@ try snapshot("query")
 precondition(rows().contains { $0.entry.name == "Spotlight" })
 press(53)
 precondition(input.stringValue.isEmpty && rows().isEmpty)
-print("Passed app discovery, frequency ranking, search, safety, navigation and appearance checks.")
+// Wait past the debounce so the actual Spotlight query starts. A sandbox can
+// deny the query, but even then macOS validates its predicate before returning.
+let fileSearch = FileSearch()
+let cases: [(String, Scope)] = [
+    ("sp", .all), ("a turtle", .all), ("a'\"b", .all), ("hi\\", .all),
+    ("a*?", .all), ("åäö", .all), ("🐢🚀", .all), ("fi", .files), ("do", .folders)
+]
+var completed = 0
+for (text, scope) in cases {
+    var finished = false
+    fileSearch.find("superseded", scope: .all) { _, _ in preconditionFailure("Stale search completed") }
+    fileSearch.find(text, scope: scope) { entries, ok in
+        if ok { completed += 1 }
+        precondition(entries.allSatisfy { entry in
+            if scope == .files { return entry.destination.category == "File" }
+            if scope == .folders { return entry.destination.category == "Folder" }
+            return true
+        })
+        finished = true
+    }
+    let deadline = Date().addingTimeInterval(10)
+    while !finished && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    precondition(finished, "Spotlight timed out")
+}
+if CommandLine.arguments.contains("--require-spotlight") { precondition(completed == cases.count) }
+print("Passed recent applications, search, navigation and appearance checks. Spotlight available for \(completed)/\(cases.count) searches.")

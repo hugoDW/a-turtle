@@ -49,11 +49,13 @@ struct Entry: Equatable {
     let name: String
     let detail: String
     let destination: Destination
+    let bundleID: String?
 
-    init(_ name: String, _ destination: Destination, detail: String = "") {
+    init(_ name: String, _ destination: Destination, detail: String = "", bundleID: String? = nil) {
         self.name = name
         self.destination = destination
         self.detail = detail
+        self.bundleID = bundleID
     }
 
     static func command(_ value: Command) -> Entry {
@@ -100,7 +102,8 @@ enum Search {
         return nil
     }
 
-    static func sections(text: String, scope: Scope, catalog: AppCatalog, matches: [Entry]) -> [Section] {
+    static func sections(text: String, scope: Scope, catalog: AppCatalog, matches: [Entry],
+                         recentIDs: [String] = []) -> [Section] {
         let term = normalized(text)
         var output: [Section] = []
         func section(_ title: String, _ items: [Entry]) {
@@ -121,7 +124,8 @@ enum Search {
 
         let commands = Command.allCases.map(Entry.command)
         if term.isEmpty && scope == .all {
-            section("Applications", catalog.suggestions)
+            let recent = recentIDs.compactMap { id in catalog.all.first { $0.bundleID == id } }
+            section("Applications", recent)
             section("Folders", Array(folders.prefix(3)))
             section("Commands", commands)
         } else if scope == .apps {
@@ -176,7 +180,8 @@ final class FileSearch: NSObject {
         } else if scope == .files {
             predicates.append(NSPredicate(format: "%K != %@", NSMetadataItemContentTypeKey, "public.folder"))
         }
-        search.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
+        // Spotlight rejects AND with just one operand. Pass the filename predicate directly.
+        search.predicate = predicates.count == 1 ? predicates[0] : NSCompoundPredicate(andPredicateWithSubpredicates: predicates)
         search.notificationBatchingInterval = 0.12
         NotificationCenter.default.addObserver(self, selector: #selector(finished),
             name: .NSMetadataQueryDidFinishGathering, object: search)
