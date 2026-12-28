@@ -62,7 +62,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let old = hotKey { UnregisterEventHotKey(old) }
         hotKey = ref
         launcher.shortcut = choice.title
-        status.button?.toolTip = "a turtle  " + choice.title + "  ·  Right-click for settings"
+        status.button?.toolTip = "Turtle  " + choice.title + "  ·  Right-click for settings"
         UserDefaults.standard.set(index, forKey: "shortcut")
         return true
     }

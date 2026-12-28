@@ -114,6 +114,7 @@ final class Row: Control {
         }
     }
     var showCategory = true
+    var pinned = false
     var active = false
     var onContextMenu: ((NSEvent) -> Void)?
     private var cachedIcon: NSImage?
@@ -121,39 +122,15 @@ final class Row: Control {
     override func rightMouseDown(with event: NSEvent) { onContextMenu?(event) }
 
     private func icon(in frame: NSRect) {
-        if case .command(let command) = entry.destination {
-            let symbol: String
-            let color: NSColor
-            switch command {
-            case .spotlight: symbol = "magnifyingglass"; color = .systemBlue
-            case .theme: symbol = "circle.lefthalf.filled"; color = .systemIndigo
-            case .settings: symbol = "gearshape.fill"; color = .systemGray
-            }
-            let tile = frame.insetBy(dx: 2, dy: 2)
-            rounded(tile, 5, color)
-            let config = NSImage.SymbolConfiguration(pointSize: 12, weight: .semibold)
-                .applying(.init(paletteColors: [.white]))
-            if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(config) {
-                image.draw(in: NSRect(x: tile.midX - image.size.width / 2, y: tile.midY - image.size.height / 2,
-                                      width: image.size.width, height: image.size.height))
-            }
-            return
-        }
-
         if cachedIcon == nil {
             switch entry.destination {
             case .application(let url):
                 cachedIcon = NSWorkspace.shared.icon(forFile: url.path)
-            case .folder(let url):
-                if Search.folders.contains(entry) {
-                    cachedIcon = NSWorkspace.shared.icon(forFile: url.path)
-                } else {
-                    cachedIcon = NSWorkspace.shared.icon(for: .folder)
-                }
+            case .folder:
+                cachedIcon = NSWorkspace.shared.icon(for: .folder)
             case .file(let url):
                 let kind = UTType(filenameExtension: url.pathExtension) ?? .data
                 cachedIcon = NSWorkspace.shared.icon(for: kind)
-            case .command: break
             }
         }
         cachedIcon?.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1,
@@ -177,6 +154,15 @@ final class Row: Control {
             right -= width(category, font)
             label(category, right, y, font, palette.secondary)
             right -= 16
+        }
+        if pinned {
+            let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+                .applying(.init(paletteColors: [palette.muted]))
+            if let pin = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: nil)?.withSymbolConfiguration(config) {
+                right -= pin.size.width
+                pin.draw(in: NSRect(x: right, y: y - pin.size.height / 2, width: pin.size.width, height: pin.size.height))
+                right -= 10
+            }
         }
         let used = label(entry.name, 42, y, font, palette.primary, limit: right - 42, middle: true)
         let start = 42 + used + 11

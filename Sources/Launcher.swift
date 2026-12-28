@@ -27,7 +27,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private var index = 0
     private var current: Entry? { rows.indices.contains(index) ? rows[index].entry : nil }
     private var catalog = AppCatalog()
-    private let recent: RecentApps
+    private let pins: Pins
     private var files: [Entry] = []
     private let search = FileSearch()
     private var busy = false
@@ -37,12 +37,12 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     var onShortcutChange: ((Int) -> Void)?
     var shortcutOptions: [String] = []
 
-    init(recent: RecentApps = RecentApps()) {
-        self.recent = recent
+    init(pins: Pins = Pins()) {
+        self.pins = pins
         panel = Panel(contentRect: surface.bounds, styleMask: [.borderless, .nonactivatingPanel],
                       backing: .buffered, defer: false)
         super.init()
-        panel.title = "a turtle"
+        panel.title = "Turtle"
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -62,7 +62,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         input.cell?.usesSingleLineMode = true
         input.cell?.isScrollable = true
         input.isAutomaticTextCompletionEnabled = false
-        input.setAccessibilityLabel("Search a turtle")
+        input.setAccessibilityLabel("Search Turtle")
         input.delegate = self
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = false
@@ -86,7 +86,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             let frame = screen.visibleFrame
             let x = frame.midX - panel.frame.width / 2
-            let y = frame.maxY - panel.frame.height - max(0, frame.height - panel.frame.height) * 0.32
+            let y = frame.maxY - panel.frame.height - max(0, frame.height - 438) * 0.32
             panel.setFrameOrigin(NSPoint(x: x.rounded(), y: y.rounded()))
         }
         configureTheme()
@@ -151,11 +151,11 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     private func refresh() {
-        input.setAccessibilityLabel("Search a turtle, " + scope.rawValue)
+        input.setAccessibilityLabel("Search Turtle, " + scope.rawValue)
         search.cancel()
         files = []
         let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        busy = ![.apps, .actions].contains(scope) && text.count >= 2
+        busy = scope != .apps && text.count >= 2
         failed = false
         render()
         guard busy else { return }
@@ -172,7 +172,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let old = preserving ? current : nil
         let offset = preserving ? scroll.contentView.bounds.origin.y : 0
         let groups = Search.sections(text: input.stringValue, scope: scope, catalog: catalog, matches: files,
-                                     recentIDs: recent.ids)
+                                     pins: pins)
         let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
         rows = []
         list.subviews = []
@@ -198,8 +198,10 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                 row.frame = NSRect(x: 0, y: y, width: w, height: 38)
                 row.palette = surface.palette
                 row.showCategory = group.title != "Files"
+                row.pinned = pins.contains(entry)
                 if case .application(let url) = entry.destination { row.active = running.contains(url.path) }
-                row.setAccessibilityLabel([entry.name, entry.detail, entry.destination.category].joined(separator: " "))
+                let label = [entry.name, entry.detail, entry.destination.category].joined(separator: " ")
+                row.setAccessibilityLabel(row.pinned ? label + ", pinned" : label)
                 row.onContextMenu = { [weak self] event in
                     self?.select(position)
                     self?.showActions(event)
@@ -209,13 +211,27 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                 y += 38
             }
         }
+        let home = scope == .all && Search.normalized(input.stringValue).isEmpty
+        // Grow down from the search field so typing never moves the caret on screen.
+        let height: CGFloat = home ? min(368, max(44, y + 6)) : 368
+        if height != scroll.frame.height {
+            var frame = panel.frame
+            frame.origin.y += frame.height - (height + 70)
+            frame.size.height = height + 70
+            panel.setFrame(frame, display: false)
+            scroll.frame.size.height = height
+            fade.frame.origin.y = scroll.frame.maxY - fade.frame.height
+        }
+        fade.isHidden = y <= height
         if rows.isEmpty {
-            let empty = EmptyState(frame: NSRect(x: 0, y: 0, width: w, height: 336))
+            let empty = EmptyState(frame: NSRect(x: 0, y: 0, width: w, height: home ? 38 : 336))
             empty.palette = surface.palette
-            if busy { empty.message = "Searching…" }
+            if home { empty.message = "Select an app or folder and press ⌘P to pin it here." }
+            else if busy { empty.message = "Searching…" }
             else if failed { empty.message = "Spotlight search is unavailable" }
-            else if scope == .files && input.stringValue.count < 2 { empty.message = "Type at least two characters to find files" }
-            else { empty.message = scope == .all ? "No matching results" : "No matching " + scope.rawValue.lowercased() }
+            else if (scope == .files || scope == .folders) && input.stringValue.count < 2 {
+                empty.message = "Type at least two characters to find " + scope.rawValue.lowercased()
+            } else { empty.message = scope == .all ? "No matching results" : "No matching " + scope.rawValue.lowercased() }
             empty.setAccessibilityElement(true)
             empty.setAccessibilityRole(.staticText)
             empty.setAccessibilityValue(empty.message)
@@ -223,7 +239,9 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         }
         list.frame = NSRect(x: 0, y: 0, width: w, height: max(scroll.bounds.height, y + 6))
         list.scroll(NSPoint(x: 0, y: min(offset, list.bounds.height - scroll.bounds.height)))
-        select(rows.firstIndex(where: { $0.entry == old }) ?? 0, reveal: !preserving)
+        let previous = rows.firstIndex { $0.entry == old }
+        let fallback = preserving ? max(0, min(index, rows.count - 1)) : 0
+        select(previous ?? fallback, reveal: previous == nil)
     }
 
     private func select(_ position: Int, reveal: Bool = true) {
@@ -247,6 +265,8 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if flags == .command {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "k": showActions()
+            case "p":
+                if !event.isARepeat, let current { togglePin(current) }
             case ",": showSettings()
             case "t": toggleTheme()
             case "r": reveal()
@@ -283,15 +303,9 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         guard let entry = current else { return }
         switch entry.destination {
         case .application(let url):
-            let fromSearch = !Search.normalized(input.stringValue).isEmpty
             hide()
-            NSWorkspace.shared.openApplication(at: url, configuration: .init()) { [weak self] app, error in
-                DispatchQueue.main.async {
-                    if let error { NSApp.presentError(error); return }
-                    guard let self, app != nil else { return }
-                    self.recent.record(entry, fromSearch: fromSearch)
-                    if self.panel.isVisible { self.render(preserving: true) }
-                }
+            NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, error in
+                if let error { DispatchQueue.main.async { NSApp.presentError(error) } }
             }
         case .folder(let url):
             let keys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
@@ -300,13 +314,6 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             hide()
             if !NSWorkspace.shared.open(url) { NSSound.beep() }
         case .file: reveal()
-        case .command(.spotlight):
-            hide()
-            if !NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Spotlight-Settings.extension")!) {
-                NSSound.beep()
-            }
-        case .command(.theme): toggleTheme()
-        case .command(.settings): showSettings()
         }
     }
 
@@ -331,23 +338,34 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if panel.isVisible { panel.makeKey(); focus() }
     }
 
+    private func togglePin(_ entry: Entry) {
+        pins.toggle(entry)
+        render(preserving: true)
+    }
+
     private func showActions(_ event: NSEvent? = nil) {
+        pop(actionsMenu(), event: event)
+    }
+
+    func actionsMenu() -> NSMenu {
         let menu = NSMenu()
         if let entry = current {
             menu.add(entry.destination.action, key: "\r", flags: []) { [weak self] in self?.performDefault() }
-            if entry.destination.url != nil {
-                switch entry.destination {
-                case .application, .folder:
-                    menu.add("Show in Finder", key: "r") { [weak self] in self?.reveal() }
-                default: break
+            switch entry.destination {
+            case .application, .folder:
+                let pinAction = pins.contains(entry) ? "Unpin" : "Pin"
+                menu.add(pinAction + " " + entry.destination.category, key: "p") { [weak self] in
+                    self?.togglePin(entry)
                 }
-                menu.add("Copy Path", key: "c", flags: [.command, .shift]) { [weak self] in self?.copyPath() }
+                menu.add("Show in Finder", key: "r") { [weak self] in self?.reveal() }
+            case .file: break
             }
+            menu.add("Copy Path", key: "c", flags: [.command, .shift]) { [weak self] in self?.copyPath() }
             menu.addItem(.separator())
         }
         menu.add("Toggle Appearance", key: "t") { [weak self] in self?.toggleTheme() }
         menu.add("Settings…", key: ",") { [weak self] in self?.showSettings() }
-        pop(menu, event: event)
+        return menu
     }
 
     func showSettings() {
@@ -366,12 +384,6 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             menu.add(title, checked: title == shortcut) { [weak self] in self?.onShortcutChange?(i) }
         }
         menu.addItem(.separator())
-        if !recent.ids.isEmpty {
-            menu.add("Clear Recent Applications") { [weak self] in
-                self?.recent.clear()
-                self?.render()
-            }
-        }
         let service = SMAppService.mainApp
         let title = service.status == .requiresApproval ? "Approve Start at Login…" : "Start at Login"
         menu.add(title, checked: service.status == .enabled) {
@@ -388,7 +400,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                 else { NSApp.presentError(error) }
             }
         }
-        menu.add("Quit a turtle", key: "q") { NSApp.terminate(nil) }
+        menu.add("Quit Turtle", key: "q") { NSApp.terminate(nil) }
         return menu
     }
 }

@@ -4,7 +4,7 @@ let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 let installed = AppCatalog.load()
 precondition(!installed.all.isEmpty)
-precondition(Set(installed.all.compactMap { $0.destination.url }).count == installed.all.count)
+precondition(Set(installed.all.map { $0.destination.url }).count == installed.all.count)
 let root = Search.home.path
 let sample = FileSearch.entry(path: root + "/Documents/My Report.pdf", isFolder: false, scope: .all)!
 precondition(sample.destination.action == "Show in Finder")
@@ -18,46 +18,54 @@ precondition(FileSearch.entry(path: root + "/Documents/Test.txt", isFolder: fals
 let fixtures = (1...7).map { number in
     let name = "Fixture \(number)"
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(name + ".app")
-    return Entry(name, .application(url), bundleID: "test.fixture.\(number)")
+    return Entry(name, .application(url))
 }
 let sampleCatalog = AppCatalog(fixtures.reversed())
 let suite = "tests." + UUID().uuidString
 let defaults = UserDefaults(suiteName: suite)!
 defer { defaults.removePersistentDomain(forName: suite) }
-let history = RecentApps(defaults: defaults)
-func homeApps(_ catalog: AppCatalog) -> [Entry] {
-    Search.sections(text: "", scope: .all, catalog: catalog, matches: [], recentIDs: history.ids)
-        .first { $0.title == "Applications" }?.entries ?? []
+defaults.set(["test.legacy"], forKey: "recentAppBundleIDs")
+let pins = Pins(defaults: defaults)
+precondition(defaults.object(forKey: "recentAppBundleIDs") == nil)
+func home(_ store: Pins) -> [Section] {
+    Search.sections(text: "", scope: .all, catalog: sampleCatalog, matches: [], pins: store)
 }
-precondition(homeApps(sampleCatalog).isEmpty)
-history.record(fixtures[0], fromSearch: false)
-history.record(sample, fromSearch: true)
-precondition(history.ids.isEmpty)
-for entry in fixtures { history.record(entry, fromSearch: true) }
-history.record(fixtures[3], fromSearch: true)
-history.record(fixtures[5], fromSearch: false)
-let expected = [3, 6, 5, 4, 2].map { fixtures[$0] }
-precondition(homeApps(sampleCatalog) == expected)
-precondition(RecentApps(defaults: defaults).ids == expected.compactMap(\.bundleID))
-precondition(homeApps(AppCatalog([fixtures[5]])) == [fixtures[5]])
-precondition(homeApps(AppCatalog()).isEmpty)
-history.clear()
-precondition(homeApps(sampleCatalog).isEmpty)
-let filtered = Search.sections(text: "  fÍxture 1 ", scope: .apps, catalog: sampleCatalog, matches: [sample])
+precondition(home(pins).isEmpty)
+let folder = FileSearch.entry(path: root + "/Fixture Folder", isFolder: true, scope: .all)!
+let other = FileSearch.entry(path: root + "/Other/Fixture Folder", isFolder: true, scope: .all)!
+pins.toggle(sample)
+precondition(home(pins).isEmpty)
+pins.toggle(folder)
+pins.toggle(other)
+for entry in fixtures.reversed() { pins.toggle(entry) }
+let restored = Pins(defaults: defaults)
+let groups = home(restored)
+precondition(groups.map(\.title) == ["Applications", "Folders"])
+precondition(groups[0].entries == Array(fixtures.reversed()))
+precondition(groups[1].entries == [folder, other])
+precondition(restored.applications(in: AppCatalog()).isEmpty)
+let folderResults = Search.sections(text: "Fixture", scope: .folders, catalog: sampleCatalog,
+                                    matches: [folder, sample], pins: restored)
+precondition(folderResults.first?.entries == [folder, other])
+pins.toggle(other)
+pins.toggle(folder)
+for entry in fixtures { pins.toggle(entry) }
+precondition(home(Pins(defaults: defaults)).isEmpty)
+let filtered = Search.sections(text: "  fÍxture 1 ", scope: .apps, catalog: sampleCatalog, matches: [sample], pins: pins)
 precondition(filtered.first?.entries == [fixtures[0]])
-precondition(Search.sections(text: "report", scope: .all, catalog: AppCatalog(), matches: [sample]).first?.entries == [sample])
-precondition(Scope.all.next(backward: true) == .actions)
+precondition(Search.sections(text: "report", scope: .all, catalog: AppCatalog(), matches: [sample], pins: pins).first?.entries == [sample])
+precondition(Scope.all.next(backward: true) == .folders)
 precondition(Scope.all.next(backward: false) == .apps)
-let launcher = Launcher(recent: history)
+let launcher = Launcher(pins: pins)
 launcher.setCatalog(installed)
 let panel = launcher.panel
 let view = panel.contentView!
 let input = view.subviews.compactMap { $0 as? NSTextField }.first!
 let scroll = view.subviews.compactMap { $0 as? NSScrollView }.first!
 func rows() -> [Row] { scroll.documentView!.subviews.compactMap { $0 as? Row } }
-func press(_ key: UInt16, _ flags: NSEvent.ModifierFlags = []) {
+func press(_ key: UInt16, _ flags: NSEvent.ModifierFlags = [], characters: String = "") {
     let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
-        windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+        windowNumber: panel.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
         isARepeat: false, keyCode: key)!
     panel.sendEvent(event)
 }
@@ -70,21 +78,40 @@ func snapshot(_ name: String) throws {
     try rep.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: ".build/\(name).png"))
 }
 launcher.chooseTheme(.dark, save: false)
-precondition(rows().first?.selected == true)
-precondition(!rows().contains { $0.entry.destination.category == "Application" })
-history.record(fixtures[1], fromSearch: true)
+precondition(rows().isEmpty && panel.title == "Turtle")
+precondition(Scope.allCases == [.all, .apps, .files, .folders])
+let compactHeight = panel.frame.height
+let top = panel.frame.maxY
+func chooseAction(_ name: String) {
+    let menu = launcher.actionsMenu()
+    let item = menu.item(withTitle: name)!
+    precondition(NSApp.sendAction(item.action!, to: item.target, from: item))
+}
 launcher.setCatalog(sampleCatalog)
-launcher.chooseTheme(.dark, save: false)
+input.stringValue = fixtures[1].name
+launcher.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+precondition(panel.frame.height > compactHeight && panel.frame.maxY == top)
+chooseAction("Pin Application")
+precondition(rows().first?.pinned == true)
+input.stringValue = ""
+launcher.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
 precondition(rows().first?.entry == fixtures[1])
-let clear = launcher.settingsMenu().item(withTitle: "Clear Recent Applications")!
-precondition(NSApp.sendAction(clear.action!, to: clear.target, from: clear))
-precondition(history.ids.isEmpty)
+press(35, .command, characters: "p")
+precondition(!pins.contains(fixtures[1]))
+pins.toggle(folder)
+launcher.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+precondition(rows().first?.entry == folder)
+chooseAction("Unpin Folder")
+precondition(pins.folders.isEmpty)
+precondition(rows().isEmpty && panel.frame.height == compactHeight)
 launcher.setCatalog(installed)
 launcher.chooseTheme(.dark, save: false)
 precondition(!view.subviews.contains { $0 is NSButton })
 precondition(input.frame.maxX > view.bounds.maxX - 30)
 precondition(launcher.settingsMenu().items.contains { $0.title.contains("Start at Login") })
 try snapshot("dark")
+press(48)
+precondition(rows().count == installed.all.count)
 press(125)
 precondition(rows()[1].selected)
 press(126)
@@ -94,22 +121,21 @@ precondition(rows().last?.selected == true)
 press(125)
 precondition(rows().first?.selected == true)
 launcher.chooseTheme(.light, save: false)
-try snapshot("light")
-press(48)
-precondition(rows().count == installed.all.count)
 press(48, .shift)
-input.stringValue = "spot"
+try snapshot("light")
+launcher.setCatalog(sampleCatalog)
+input.stringValue = fixtures[0].name
 launcher.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
 launcher.chooseTheme(.dark, save: false)
 try snapshot("query")
-precondition(rows().contains { $0.entry.name == "Spotlight" })
+precondition(rows().first?.entry == fixtures[0])
 press(53)
 precondition(input.stringValue.isEmpty && rows().isEmpty)
 // Wait past the debounce so the actual Spotlight query starts. A sandbox can
 // deny the query, but even then macOS validates its predicate before returning.
 let fileSearch = FileSearch()
 let cases: [(String, Scope)] = [
-    ("sp", .all), ("a turtle", .all), ("a'\"b", .all), ("hi\\", .all),
+    ("sp", .all), ("turtle", .all), ("a'\"b", .all), ("hi\\", .all),
     ("a*?", .all), ("åäö", .all), ("🐢🚀", .all), ("fi", .files), ("do", .folders)
 ]
 var completed = 0
@@ -132,4 +158,4 @@ for (text, scope) in cases {
     precondition(finished, "Spotlight timed out")
 }
 if CommandLine.arguments.contains("--require-spotlight") { precondition(completed == cases.count) }
-print("Passed recent applications, search, navigation and appearance checks. Spotlight available for \(completed)/\(cases.count) searches.")
+print("Passed application and folder pinning, search, navigation and appearance checks. Spotlight available for \(completed)/\(cases.count) searches.")

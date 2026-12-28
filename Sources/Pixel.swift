@@ -30,7 +30,7 @@ enum Pixel {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = "a turtle"
+        image.accessibilityDescription = "Turtle"
         return image
     }
 }

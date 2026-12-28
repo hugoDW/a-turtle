@@ -1,7 +1,7 @@
 import Foundation
 
 enum Scope: String, CaseIterable {
-    case all = "All Results", apps = "Apps", files = "Files", folders = "Folders", actions = "Commands"
+    case all = "All Results", apps = "Apps", files = "Files", folders = "Folders"
 
     func next(backward: Bool) -> Scope {
         let options = Self.allCases
@@ -10,17 +10,12 @@ enum Scope: String, CaseIterable {
     }
 }
 
-enum Command: String, CaseIterable {
-    case spotlight = "Spotlight", theme = "Toggle Appearance", settings = "a turtle Settings"
-}
-
 enum Destination: Equatable {
-    case application(URL), file(URL), folder(URL), command(Command)
+    case application(URL), file(URL), folder(URL)
 
-    var url: URL? {
+    var url: URL {
         switch self {
         case .application(let url), .file(let url), .folder(let url): return url
-        case .command: return nil
         }
     }
 
@@ -29,8 +24,6 @@ enum Destination: Equatable {
         case .application: return "Application"
         case .file: return "File"
         case .folder: return "Folder"
-        case .command(.spotlight): return "System Setting"
-        case .command: return "Command"
         }
     }
 
@@ -39,8 +32,6 @@ enum Destination: Equatable {
         case .application: return "Open Application"
         case .folder: return "Open Folder"
         case .file: return "Show in Finder"
-        case .command(.spotlight), .command(.settings): return "Open Settings"
-        case .command(.theme): return "Change Theme"
         }
     }
 }
@@ -49,18 +40,11 @@ struct Entry: Equatable {
     let name: String
     let detail: String
     let destination: Destination
-    let bundleID: String?
 
-    init(_ name: String, _ destination: Destination, detail: String = "", bundleID: String? = nil) {
+    init(_ name: String, _ destination: Destination, detail: String = "") {
         self.name = name
         self.destination = destination
         self.detail = detail
-        self.bundleID = bundleID
-    }
-
-    static func command(_ value: Command) -> Entry {
-        let detail = value == .spotlight ? "System Settings" : (value == .theme ? "a turtle" : "")
-        return Entry(value.rawValue, .command(value), detail: detail)
     }
 }
 
@@ -71,19 +55,6 @@ struct Section {
 
 enum Search {
     static let home = FileManager.default.homeDirectoryForCurrentUser
-    static let folders: [Entry] = {
-        let manager = FileManager.default
-        let locations: [FileManager.SearchPathDirectory] = [
-            .downloadsDirectory, .documentDirectory, .desktopDirectory, .picturesDirectory,
-            .moviesDirectory, .musicDirectory, .applicationDirectory
-        ]
-        return locations.compactMap { location in
-            let domain: FileManager.SearchPathDomainMask = location == .applicationDirectory ? .localDomainMask : .userDomainMask
-            guard let url = manager.urls(for: location, in: domain).first,
-                  manager.fileExists(atPath: url.path) else { return nil }
-            return Entry(manager.displayName(atPath: url.path), .folder(url))
-        }
-    }()
 
     static func normalized(_ value: String) -> String {
         value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -98,12 +69,11 @@ enum Search {
         if words.contains(where: { $0.hasPrefix(term) }) { return 2 }
         if name.contains(term) { return 3 }
         if words.count >= 2 && String(words.compactMap(\.first)).hasPrefix(term) { return 4 }
-        if case .command(.theme) = entry.destination, ["theme", "dark", "light"].contains(where: { $0.hasPrefix(term) }) { return 5 }
         return nil
     }
 
     static func sections(text: String, scope: Scope, catalog: AppCatalog, matches: [Entry],
-                         recentIDs: [String] = []) -> [Section] {
+                         pins: Pins) -> [Section] {
         let term = normalized(text)
         var output: [Section] = []
         func section(_ title: String, _ items: [Entry]) {
@@ -122,22 +92,28 @@ enum Search {
             }.map(\.0)
         }
 
-        let commands = Command.allCases.map(Entry.command)
         if term.isEmpty && scope == .all {
-            let recent = recentIDs.compactMap { id in catalog.all.first { $0.bundleID == id } }
-            section("Applications", recent)
-            section("Folders", Array(folders.prefix(3)))
-            section("Commands", commands)
+            section("Applications", pins.applications(in: catalog))
+            section("Folders", pins.folders)
         } else if scope == .apps {
             section("Applications", ranked(catalog.all))
-        } else if scope == .actions {
-            section("Commands", ranked(commands))
         } else {
-            if scope == .all { section("Results", ranked(catalog.all + commands)) }
-            let pinned = scope == .files ? [] : folders
-            let paths = Set(pinned.compactMap { $0.destination.url?.path })
-            let more = matches.filter { !paths.contains($0.destination.url?.path ?? "") }
-            section(scope == .folders ? "Folders" : "Files", ranked(pinned + more))
+            if scope == .all { section("Results", ranked(catalog.all)) }
+            if scope != .files {
+                let pinned = pins.folders
+                let paths = Set(pinned.map { $0.destination.url.path })
+                let folders = matches.filter {
+                    guard case .folder(let url) = $0.destination else { return false }
+                    return !paths.contains(url.path)
+                }
+                section("Folders", ranked(pinned + folders))
+            }
+            if scope != .folders {
+                section("Files", ranked(matches.filter {
+                    if case .file = $0.destination { return true }
+                    return false
+                }))
+            }
         }
         return output
     }
@@ -194,7 +170,7 @@ final class FileSearch: NSObject {
 
     static func entry(path: String, isFolder: Bool, scope: Scope) -> Entry? {
         let prefix = Search.home.path + "/"
-        guard path.hasPrefix(prefix), scope != .apps, scope != .actions,
+        guard path.hasPrefix(prefix), scope != .apps,
               !(isFolder && scope == .files), !(!isFolder && scope == .folders) else { return nil }
         let pieces = path.dropFirst(prefix.count).split(separator: "/")
         guard let last = pieces.last, pieces.first != "Library",
