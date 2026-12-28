@@ -52,9 +52,17 @@ class Canvas: NSView {
 }
 
 final class Surface: Canvas {
+    var showsBlockCursor = true {
+        didSet { if oldValue != showsBlockCursor { needsDisplay = true } }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         rounded(bounds.insetBy(dx: 0.5, dy: 0.5), 26, palette.background, stroke: palette.border)
         Pixel.draw(center: .init(x: 28, y: 32), scale: 2, color: palette.muted)
+        if showsBlockCursor {
+            palette.muted.setFill()
+            NSRect(x: 54, y: 23, width: 10, height: 18).fill()
+        }
     }
 }
 

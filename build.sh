@@ -10,12 +10,12 @@ swiftc -target "$target" Sources/Pixel.swift Tools/Icon.swift -o .build/icon
 iconutil --convert icns .build/AppIcon.iconset -o ".build/$name.icns"
 swiftc -O -target "$target" Sources/*.swift -o ".build/$name"
 # Sign before copying the app into a directory managed by Finder or a file provider.
-stage="$(mktemp -d .build/stage.XXXXXXXX)"
+stage="$(mktemp -d "${TMPDIR:-/tmp}/turtle.XXXXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/$name.app/Contents"
 mkdir -p "$bundle/MacOS" "$bundle/Resources"
-cp Info.plist "$bundle/"
-cp ".build/$name.icns" "$bundle/Resources/"
+cp -X Info.plist "$bundle/"
+cp -X ".build/$name.icns" "$bundle/Resources/"
 install -m 755 ".build/$name" "$bundle/MacOS/$name"
 codesign --force --sign - --options runtime --timestamp=none "$stage/$name.app"
 codesign --verify --strict "$stage/$name.app"

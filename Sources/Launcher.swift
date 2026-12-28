@@ -101,8 +101,8 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     private func focus() {
         panel.makeFirstResponder(input)
+        updateCursor()
         if let editor = input.currentEditor() as? NSTextView {
-            editor.insertionPointColor = surface.palette.primary
             editor.isAutomaticTextReplacementEnabled = false
             editor.isAutomaticSpellingCorrectionEnabled = false
             editor.isAutomaticQuoteSubstitutionEnabled = false
@@ -119,6 +119,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         files = []
         folder = nil
         input.stringValue = ""
+        updateCursor()
         query = SearchQuery("")
         normalScope = .all
         finderScope = .all
@@ -132,14 +133,18 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     func controlTextDidChange(_ obj: Notification) { refresh() }
 
+    private func updateCursor() {
+        surface.showsBlockCursor = input.stringValue.isEmpty
+        let editor = input.currentEditor() as? NSTextView
+        editor?.insertionPointColor = surface.showsBlockCursor ? .clear : surface.palette.primary
+    }
+
     private func configureTheme() {
         panel.appearance = theme == .system ? nil : NSAppearance(named: theme == .dark ? .darkAqua : .aqua)
         let palette = Palette(dark: panel.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
         [surface, fade].forEach { $0.palette = palette }
         input.textColor = palette.primary
-        input.placeholderAttributedString = NSAttributedString(string: "Search apps, files, and folders…",
-            attributes: [.font: input.font!, .foregroundColor: palette.muted])
-        (input.currentEditor() as? NSTextView)?.insertionPointColor = palette.primary
+        updateCursor()
     }
 
     func chooseTheme(_ choice: Theme, save: Bool = true) {
@@ -158,6 +163,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     private func refresh() {
+        updateCursor()
         let next = SearchQuery(input.stringValue)
         if next.directory != query.directory { folder = nil }
         query = next
