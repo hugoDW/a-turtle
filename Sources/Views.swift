@@ -126,7 +126,6 @@ final class Row: Control {
     }
     var showCategory = true
     var pinned = false
-    var active = false
     var onContextMenu: ((NSEvent) -> Void)?
     private var cachedIcon: NSImage?
 
@@ -154,10 +153,6 @@ final class Row: Control {
         }
         let y = bounds.midY
         icon(in: NSRect(x: 6, y: y - 13, width: 26, height: 26))
-        if active {
-            palette.muted.setFill()
-            NSBezierPath(ovalIn: NSRect(x: 17.5, y: y + 13.5, width: 3, height: 3)).fill()
-        }
         let font = type(14)
         var right = bounds.maxX - 9
         if showCategory {

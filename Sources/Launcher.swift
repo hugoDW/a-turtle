@@ -244,7 +244,6 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let offset = preserving ? scroll.contentView.bounds.origin.y : 0
         let groups = Search.sections(query: query, scope: scope, catalog: catalog, matches: files,
                                      pins: pins)
-        let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
         rows = []
         list.subviews = []
         var y: CGFloat = 0
@@ -270,7 +269,6 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                 row.palette = surface.palette
                 row.showCategory = group.title != "Files"
                 row.pinned = pins.contains(entry)
-                if case .application(let url) = entry.destination { row.active = running.contains(url.path) }
                 let label = [entry.name, entry.detail, entry.destination.category].joined(separator: " ")
                 row.setAccessibilityLabel(row.pinned ? label + ", pinned" : label)
                 row.onContextMenu = { [weak self] event in
