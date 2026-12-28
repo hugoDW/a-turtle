@@ -1,0 +1,6 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+mkdir -p .build/modules
+swiftc -module-cache-path .build/modules Sources/{AppCatalog,Launcher,Search,Pixel,Views}.swift Tests/main.swift -o .build/tests
+.build/tests "$@"
