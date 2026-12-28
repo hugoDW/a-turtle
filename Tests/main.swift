@@ -162,6 +162,7 @@ func snapshot(_ name: String) throws {
 }
 launcher.chooseTheme(.dark, save: false)
 precondition(rows().isEmpty && panel.title == "Turtle")
+precondition(scroll.documentView!.subviews.isEmpty && scroll.frame.height == 0)
 precondition(Scope.allCases == [.all, .apps, .files, .folders])
 let compactHeight = panel.frame.height
 let top = panel.frame.maxY
@@ -179,6 +180,7 @@ press(48)
 precondition(rows().count == fixtures.count)
 typeQuery("\"")
 precondition(rows().isEmpty)
+precondition(scroll.documentView!.subviews.first is EmptyState && scroll.frame.height > 0)
 pins.toggle(folder)
 typeQuery("\"Fixture")
 precondition(rows().map { $0.entry! } == [folder])
@@ -224,6 +226,7 @@ typeQuery("")
 chooseAction("Unpin Folder")
 precondition(pins.folders.isEmpty)
 precondition(rows().isEmpty && panel.frame.height == compactHeight)
+precondition(scroll.documentView!.subviews.isEmpty && scroll.frame.height == 0)
 launcher.setCatalog(installed)
 launcher.chooseTheme(.dark, save: false)
 precondition(!view.subviews.contains { $0 is NSButton })

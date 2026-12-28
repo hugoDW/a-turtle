@@ -256,8 +256,9 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             }
         }
         let home = query.text.isEmpty && scope == .all
+        let searchOnly = home && !query.finder && rows.isEmpty
         // Grow down from the search field so typing never moves the caret on screen.
-        let height: CGFloat = home ? min(368, max(44, y + 6)) : 368
+        let height: CGFloat = searchOnly ? 0 : (home ? min(368, max(44, y + 6)) : 368)
         if height != scroll.frame.height {
             var frame = panel.frame
             frame.origin.y += frame.height - (height + 70)
@@ -267,13 +268,12 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             fade.frame.origin.y = scroll.frame.maxY - fade.frame.height
         }
         fade.isHidden = y <= height
-        if rows.isEmpty {
+        if rows.isEmpty && !searchOnly {
             let empty = EmptyState(frame: NSRect(x: 0, y: 0, width: w, height: home ? 38 : 336))
             empty.palette = surface.palette
             if query.finder && query.text.isEmpty {
                 empty.message = "Type a file or folder name to search Finder."
-            } else if home { empty.message = "Select an app or folder and press ⌘P to pin it here." }
-            else if busy { empty.message = "Searching…" }
+            } else if busy { empty.message = "Searching…" }
             else if failed { empty.message = query.directory == nil ? "Spotlight search is unavailable" : "Folder not found or unavailable" }
             else if query.directory != nil && query.term.isEmpty && scope == .all {
                 empty.message = "No visible items in this folder"
