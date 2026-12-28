@@ -68,6 +68,8 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         input.isAutomaticTextCompletionEnabled = false
         input.setAccessibilityLabel("Search Turtle")
         input.delegate = self
+        NotificationCenter.default.addObserver(self, selector: #selector(selectionChanged),
+            name: NSTextView.didChangeSelectionNotification, object: nil)
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = false
         scroll.automaticallyAdjustsContentInsets = false
@@ -133,10 +135,29 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
 
     func controlTextDidChange(_ obj: Notification) { refresh() }
 
+    @objc private func selectionChanged(_ note: Notification) {
+        guard let editor = note.object as? NSTextView, editor === input.currentEditor() else { return }
+        // AppKit scrolls long queries into view after changing the selection.
+        DispatchQueue.main.async { [weak self] in self?.updateCursor() }
+    }
+
     private func updateCursor() {
-        surface.showsBlockCursor = input.stringValue.isEmpty
-        let editor = input.currentEditor() as? NSTextView
-        editor?.insertionPointColor = surface.showsBlockCursor ? .clear : surface.palette.primary
+        let start = input.frame.minX + 2
+        guard let editor = input.currentEditor() as? NSTextView else {
+            surface.cursorX = input.stringValue.isEmpty ? start : nil
+            surface.cursorOverText = false
+            return
+        }
+        let selection = editor.selectedRange()
+        editor.insertionPointColor = editor.hasMarkedText() ? surface.palette.primary : .clear
+        guard selection.length == 0, selection.location <= editor.string.utf16.count, !editor.hasMarkedText() else {
+            surface.cursorX = nil
+            return
+        }
+        surface.cursorOverText = selection.location < editor.string.utf16.count
+        let rect = editor.firstRect(forCharacterRange: selection, actualRange: nil)
+        let x = surface.convert(panel.convertFromScreen(rect), from: nil).minX
+        surface.cursorX = editor.string.isEmpty ? start : min(input.frame.maxX, max(start, x.rounded()))
     }
 
     private func configureTheme() {

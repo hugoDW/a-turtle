@@ -163,7 +163,8 @@ func snapshot(_ name: String) throws {
 launcher.chooseTheme(.dark, save: false)
 precondition(rows().isEmpty && panel.title == "Turtle")
 precondition(input.placeholderString == nil && input.placeholderAttributedString == nil)
-precondition((view as? Surface)?.showsBlockCursor == true)
+let surface = view as! Surface
+let cursorStart = surface.cursorX!
 precondition(scroll.documentView!.subviews.isEmpty && scroll.frame.height == 0)
 precondition(Scope.allCases == [.all, .apps, .files, .folders])
 let compactHeight = panel.frame.height
@@ -181,7 +182,17 @@ func typeQuery(_ value: String) {
 press(48)
 precondition(rows().count == fixtures.count)
 typeQuery("\"")
-precondition((view as? Surface)?.showsBlockCursor == false)
+func moveCaret(_ position: Int, length: Int = 0) {
+    let editor = input.currentEditor() as! NSTextView
+    editor.selectedRange = NSRange(location: position, length: length)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+}
+moveCaret(1)
+precondition(surface.cursorX! > cursorStart && !surface.cursorOverText)
+moveCaret(0)
+precondition(surface.cursorOverText)
+moveCaret(0, length: 1)
+precondition(surface.cursorX == nil)
 precondition(rows().isEmpty)
 precondition(scroll.documentView!.subviews.first is EmptyState && scroll.frame.height > 0)
 pins.toggle(folder)
@@ -229,7 +240,7 @@ typeQuery("")
 chooseAction("Unpin Folder")
 precondition(pins.folders.isEmpty)
 precondition(rows().isEmpty && panel.frame.height == compactHeight)
-precondition((view as? Surface)?.showsBlockCursor == true)
+precondition(surface.cursorX == cursorStart)
 precondition(scroll.documentView!.subviews.isEmpty && scroll.frame.height == 0)
 launcher.setCatalog(installed)
 launcher.chooseTheme(.dark, save: false)
@@ -254,6 +265,7 @@ launcher.setCatalog(sampleCatalog)
 input.stringValue = fixtures[0].name
 launcher.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
 launcher.chooseTheme(.dark, save: false)
+moveCaret(input.stringValue.utf16.count)
 try snapshot("query")
 precondition(rows().first?.entry == fixtures[0])
 press(53)
