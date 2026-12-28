@@ -1,5 +1,7 @@
 # a turtle
 
+<img width="2400" height="1350" alt="image" src="https://github.com/user-attachments/assets/32fe1f6a-1386-4724-9c0e-666bd4dbe191" />
+
 A local app and file launcher for macOS 14 and later, built with Swift and AppKit. Press **⌘ Space** to search or click the pixel turtle in the menu bar. Choose pure black, pure white, or the system appearance.
 
 ## Build and run
