@@ -28,7 +28,7 @@ defaults.set(["test.legacy"], forKey: "recentAppBundleIDs")
 let pins = Pins(defaults: defaults)
 precondition(defaults.object(forKey: "recentAppBundleIDs") == nil)
 func home(_ store: Pins) -> [Section] {
-    Search.sections(text: "", scope: .all, catalog: sampleCatalog, matches: [], pins: store)
+    Search.sections(query: SearchQuery(""), scope: .all, catalog: sampleCatalog, matches: [], pins: store)
 }
 precondition(home(pins).isEmpty)
 let folder = FileSearch.entry(path: root + "/Fixture Folder", isFolder: true, scope: .all)!
@@ -44,18 +44,32 @@ precondition(groups.map(\.title) == ["Applications", "Folders"])
 precondition(groups[0].entries == Array(fixtures.reversed()))
 precondition(groups[1].entries == [folder, other])
 precondition(restored.applications(in: AppCatalog()).isEmpty)
-let folderResults = Search.sections(text: "Fixture", scope: .folders, catalog: sampleCatalog,
+let folderResults = Search.sections(query: SearchQuery("Fixture"), scope: .folders, catalog: sampleCatalog,
                                     matches: [folder, sample], pins: restored)
 precondition(folderResults.first?.entries == [folder, other])
 pins.toggle(other)
 pins.toggle(folder)
 for entry in fixtures { pins.toggle(entry) }
 precondition(home(Pins(defaults: defaults)).isEmpty)
-let filtered = Search.sections(text: "  fÍxture 1 ", scope: .apps, catalog: sampleCatalog, matches: [sample], pins: pins)
+let filtered = Search.sections(query: SearchQuery("  fÍxture 1 "), scope: .apps, catalog: sampleCatalog, matches: [sample], pins: pins)
 precondition(filtered.first?.entries == [fixtures[0]])
-precondition(Search.sections(text: "report", scope: .all, catalog: AppCatalog(), matches: [sample], pins: pins).first?.entries == [sample])
+precondition(Search.sections(query: SearchQuery("report"), scope: .all, catalog: AppCatalog(), matches: [sample], pins: pins).first?.entries == [sample])
 precondition(Scope.all.next(backward: true) == .folders)
 precondition(Scope.all.next(backward: false) == .apps)
+// A leading quote limits results to Finder items, even when an app matches.
+let quoted = SearchQuery("\"Fixture")
+precondition(quoted.finder && quoted.text == "Fixture")
+precondition(SearchQuery("  “Fixture Folder” ").text == "Fixture Folder")
+precondition(SearchQuery("\"Fixture Folder\"").text == "Fixture Folder")
+precondition(!SearchQuery("X\"Y").finder)
+precondition(!SearchQuery("\"").shouldSearchFiles(in: .all))
+precondition(SearchQuery("\"x").shouldSearchFiles(in: .all))
+precondition(!SearchQuery("x").shouldSearchFiles(in: .all))
+let matchingFile = FileSearch.entry(path: root + "/Fixture.txt", isFolder: false, scope: .all)!
+let finderResults = Search.sections(query: quoted, scope: .all, catalog: sampleCatalog,
+                                    matches: [matchingFile, folder], pins: pins)
+precondition(finderResults.flatMap(\.entries) == [folder, matchingFile])
+precondition(Scope.all.next(backward: false, finder: true) == .files)
 let launcher = Launcher(pins: pins)
 launcher.setCatalog(installed)
 let panel = launcher.panel
@@ -88,6 +102,25 @@ func chooseAction(_ name: String) {
     precondition(NSApp.sendAction(item.action!, to: item.target, from: item))
 }
 launcher.setCatalog(sampleCatalog)
+func typeQuery(_ value: String) {
+    input.stringValue = value
+    launcher.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+}
+press(48)
+precondition(rows().count == fixtures.count)
+typeQuery("\"")
+precondition(rows().isEmpty)
+pins.toggle(folder)
+typeQuery("\"Fixture")
+precondition(rows().map { $0.entry! } == [folder])
+press(48)
+precondition(rows().isEmpty)
+press(48)
+precondition(rows().first?.entry == folder)
+typeQuery("Fixture")
+precondition(rows().count == fixtures.count)
+pins.toggle(folder)
+press(48, .shift)
 input.stringValue = fixtures[1].name
 launcher.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
 precondition(panel.frame.height > compactHeight && panel.frame.maxY == top)

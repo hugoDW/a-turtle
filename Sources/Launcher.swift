@@ -21,7 +21,10 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let scroll = NSScrollView(frame: NSRect(x: 8, y: 60, width: 734, height: 368))
     private let list = Canvas()
     private let fade = Fade(frame: NSRect(x: 8, y: 422, width: 734, height: 6))
-    private var scope = Scope.all
+    private var query = SearchQuery("")
+    private var normalScope = Scope.all
+    private var finderScope = Scope.all
+    private var scope: Scope { query.finder ? finderScope : normalScope }
     private var theme = Theme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .dark
     private var rows: [Row] = []
     private var index = 0
@@ -114,7 +117,9 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         search.cancel()
         files = []
         input.stringValue = ""
-        scope = .all
+        query = SearchQuery("")
+        normalScope = .all
+        finderScope = .all
         list.subviews = []
         rows = []
     }
@@ -145,21 +150,23 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private func toggleTheme() { chooseTheme(surface.palette.dark ? .light : .dark) }
 
     private func changeScope(_ choice: Scope) {
-        scope = choice
+        if query.finder { finderScope = choice } else { normalScope = choice }
         refresh()
         focus()
     }
 
     private func refresh() {
-        input.setAccessibilityLabel("Search Turtle, " + scope.rawValue)
+        query = SearchQuery(input.stringValue)
+        if !query.finder { finderScope = .all }
+        let target = query.finder ? "Finder" : "Turtle"
+        input.setAccessibilityLabel("Search " + target + ", " + scope.rawValue)
         search.cancel()
         files = []
-        let text = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        busy = scope != .apps && text.count >= 2
+        busy = query.shouldSearchFiles(in: scope)
         failed = false
         render()
         guard busy else { return }
-        search.find(text, scope: scope) { [weak self] matches, ok in
+        search.find(query.text, scope: scope) { [weak self] matches, ok in
             guard let self else { return }
             self.files = matches
             self.busy = false
@@ -171,7 +178,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private func render(preserving: Bool = false) {
         let old = preserving ? current : nil
         let offset = preserving ? scroll.contentView.bounds.origin.y : 0
-        let groups = Search.sections(text: input.stringValue, scope: scope, catalog: catalog, matches: files,
+        let groups = Search.sections(query: query, scope: scope, catalog: catalog, matches: files,
                                      pins: pins)
         let running = Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path })
         rows = []
@@ -211,7 +218,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
                 y += 38
             }
         }
-        let home = scope == .all && Search.normalized(input.stringValue).isEmpty
+        let home = query.text.isEmpty && scope == .all
         // Grow down from the search field so typing never moves the caret on screen.
         let height: CGFloat = home ? min(368, max(44, y + 6)) : 368
         if height != scroll.frame.height {
@@ -226,10 +233,12 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if rows.isEmpty {
             let empty = EmptyState(frame: NSRect(x: 0, y: 0, width: w, height: home ? 38 : 336))
             empty.palette = surface.palette
-            if home { empty.message = "Select an app or folder and press ⌘P to pin it here." }
+            if query.finder && query.text.isEmpty {
+                empty.message = "Type a file or folder name to search Finder."
+            } else if home { empty.message = "Select an app or folder and press ⌘P to pin it here." }
             else if busy { empty.message = "Searching…" }
             else if failed { empty.message = "Spotlight search is unavailable" }
-            else if (scope == .files || scope == .folders) && input.stringValue.count < 2 {
+            else if (scope == .files || scope == .folders) && !query.shouldSearchFiles(in: scope) {
                 empty.message = "Type at least two characters to find " + scope.rawValue.lowercased()
             } else { empty.message = scope == .all ? "No matching results" : "No matching " + scope.rawValue.lowercased() }
             empty.setAccessibilityElement(true)
@@ -285,7 +294,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             return true
         }
         if event.keyCode == 48, flags == [] || flags == .shift {
-            changeScope(scope.next(backward: flags == .shift))
+            changeScope(scope.next(backward: flags == .shift, finder: query.finder))
             return true
         }
         guard flags.isEmpty else { return false }

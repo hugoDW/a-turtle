@@ -3,10 +3,30 @@ import Foundation
 enum Scope: String, CaseIterable {
     case all = "All Results", apps = "Apps", files = "Files", folders = "Folders"
 
-    func next(backward: Bool) -> Scope {
-        let options = Self.allCases
-        let index = options.firstIndex(of: self)!
+    func next(backward: Bool, finder: Bool = false) -> Scope {
+        let options = finder ? [.all, .files, .folders] : Self.allCases
+        let index = options.firstIndex(of: self) ?? 0
         return options[(index + (backward ? -1 : 1) + options.count) % options.count]
+    }
+}
+
+struct SearchQuery {
+    let text: String
+    let finder: Bool
+
+    init(_ input: String) {
+        var value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let quotes: Set<Character> = ["\"", "“", "”"]
+        finder = value.first.map(quotes.contains) ?? false
+        if finder {
+            value.removeFirst()
+            if let last = value.last, quotes.contains(last) { value.removeLast() }
+        }
+        text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func shouldSearchFiles(in scope: Scope) -> Bool {
+        scope != .apps && text.count >= (finder ? 1 : 2)
     }
 }
 
@@ -72,9 +92,10 @@ enum Search {
         return nil
     }
 
-    static func sections(text: String, scope: Scope, catalog: AppCatalog, matches: [Entry],
+    static func sections(query: SearchQuery, scope: Scope, catalog: AppCatalog, matches: [Entry],
                          pins: Pins) -> [Section] {
-        let term = normalized(text)
+        let term = normalized(query.text)
+        if query.finder && term.isEmpty { return [] }
         var output: [Section] = []
         func section(_ title: String, _ items: [Entry]) {
             if !items.isEmpty { output.append(Section(title: title, entries: items)) }
@@ -98,7 +119,7 @@ enum Search {
         } else if scope == .apps {
             section("Applications", ranked(catalog.all))
         } else {
-            if scope == .all { section("Results", ranked(catalog.all)) }
+            if scope == .all && !query.finder { section("Results", ranked(catalog.all)) }
             if scope != .files {
                 let pinned = pins.folders
                 let paths = Set(pinned.map { $0.destination.url.path })

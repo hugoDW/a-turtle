@@ -19,6 +19,7 @@ Right-click the menu bar turtle to change the theme, enable **Start at Login**, 
 
 | Keys | Action |
 | --- | --- |
+| `"` | Start a file and folder search, e.g. `"invoice` |
 | ↑ ↓ | Select a result |
 | Return | Open an app or folder, or reveal a file in Finder |
 | Tab | Switch filters |
