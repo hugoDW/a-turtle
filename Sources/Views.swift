@@ -14,7 +14,7 @@ struct Palette {
     }
 }
 
-private func type(_ size: CGFloat, _ weight: NSFont.Weight = .medium) -> NSFont {
+func type(_ size: CGFloat, _ weight: NSFont.Weight = .medium) -> NSFont {
     .systemFont(ofSize: size, weight: weight)
 }
 
@@ -23,8 +23,8 @@ private func width(_ string: String, _ font: NSFont) -> CGFloat {
 }
 
 @discardableResult
-private func label(_ string: String, _ x: CGFloat, _ y: CGFloat, _ font: NSFont, _ color: NSColor,
-                   limit: CGFloat = .greatestFiniteMagnitude, middle: Bool = false) -> CGFloat {
+func label(_ string: String, _ x: CGFloat, _ y: CGFloat, _ font: NSFont, _ color: NSColor,
+           limit: CGFloat = .greatestFiniteMagnitude, middle: Bool = false) -> CGFloat {
     let style = NSMutableParagraphStyle()
     style.lineBreakMode = middle ? .byTruncatingMiddle : .byTruncatingTail
     let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color, .paragraphStyle: style]
@@ -35,7 +35,7 @@ private func label(_ string: String, _ x: CGFloat, _ y: CGFloat, _ font: NSFont,
     return w
 }
 
-private func rounded(_ frame: NSRect, _ radius: CGFloat, _ color: NSColor, stroke: NSColor? = nil) {
+func rounded(_ frame: NSRect, _ radius: CGFloat, _ color: NSColor, stroke: NSColor? = nil) {
     let shape = NSBezierPath(roundedRect: frame, xRadius: radius, yRadius: radius)
     color.setFill()
     shape.fill()
@@ -54,22 +54,17 @@ class Canvas: NSView {
 final class Surface: Canvas {
     var cursorX: CGFloat? {
         didSet {
-            if oldValue != cursorX {
-                invalidateCursor(oldValue)
-                invalidateCursor(cursorX)
-            }
+            guard oldValue != cursorX else { return }
+            if let oldValue { setNeedsDisplay(cursorRect(oldValue)) }
+            if let cursorX { setNeedsDisplay(cursorRect(cursorX)) }
         }
     }
     var cursorOverText = false {
-        didSet { if oldValue != cursorOverText { invalidateCursor(cursorX) } }
+        didSet { if oldValue != cursorOverText, let cursorX { setNeedsDisplay(cursorRect(cursorX)) } }
     }
 
     private func cursorRect(_ x: CGFloat) -> NSRect {
         NSRect(x: x, y: 23, width: 10, height: 18)
-    }
-
-    private func invalidateCursor(_ x: CGFloat?) {
-        if let x { setNeedsDisplay(cursorRect(x)) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -92,13 +87,35 @@ final class Surface: Canvas {
 
 final class ResultList: Canvas {
     var exposesAllRows = false
-    var showAll: (() -> Void)?
+    private var updateRows: (() -> Void)?
+
+    func addHeader(_ title: String, y: CGFloat, width: CGFloat, height: CGFloat, palette: Palette) {
+        let header = Header(frame: NSRect(x: 0, y: y, width: width, height: height))
+        header.text = title
+        header.palette = palette
+        header.setAccessibilityElement(true)
+        header.setAccessibilityRole(.staticText)
+        header.setAccessibilityLabel(title)
+        addSubview(header)
+    }
+
+    func observe(_ scroll: NSScrollView, update: @escaping () -> Void) {
+        scroll.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.documentView = self
+        updateRows = update
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
+            name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+    }
+
+    @objc private func scrolled() { updateRows?() }
 
     // Assistive clients need to navigate and activate offscreen results too.
     override func accessibilityChildren() -> [Any]? {
         if !exposesAllRows {
             exposesAllRows = true
-            showAll?()
+            updateRows?()
         }
         return subviews.sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
     }
@@ -121,6 +138,16 @@ final class EmptyState: Canvas {
 
 class Control: NSButton {
     var palette = Palette(dark: true) { didSet { needsDisplay = true } }
+    var highlight: (radius: CGFloat, opacity: CGFloat)? { (9, 0.06) }
+    var selected = false {
+        didSet {
+            if highlight != nil { needsDisplay = true }
+            setAccessibilitySelected(selected)
+        }
+    }
+    var hover = false {
+        didSet { if highlight != nil && oldValue != hover { needsDisplay = true } }
+    }
     private var onClick: ((Int) -> Void)?
 
     convenience init(_ handler: @escaping (Int) -> Void) {
@@ -137,21 +164,40 @@ class Control: NSButton {
 
     override var acceptsFirstResponder: Bool { false }
     override var isFlipped: Bool { true }
-    @objc private func fire() { onClick?(tag) }
+    override func mouseEntered(with event: NSEvent) { hover = true }
+    override func mouseExited(with event: NSEvent) { hover = false }
+    override func draw(_ dirtyRect: NSRect) {
+        guard let highlight, selected || isHighlighted || hover else { return }
+        let color = selected || isHighlighted ? palette.selection : palette.primary.withAlphaComponent(highlight.opacity)
+        rounded(bounds, highlight.radius, color)
+    }
+    // A pending click or accessibility action can outlive a removed result.
+    @objc private func fire() { if superview != nil { onClick?(tag) } }
+}
+
+extension NSImage {
+    convenience init(rendering size: NSSize, draw: @escaping (NSRect) -> Void) {
+        self.init(size: size, flipped: true) { rect in
+            draw(rect)
+            return true
+        }
+        cacheMode = .always
+    }
 }
 
 final class Row: Control {
     private(set) var entry: Entry!
-    var hover = false {
-        didSet { if number == nil && oldValue != hover { needsDisplay = true } }
+    override var highlight: (radius: CGFloat, opacity: CGFloat)? { number == nil ? (10, 0.055) : nil }
+
+    // Creating a configured symbol for each marked result dominates redraw time.
+    private static let darkPin = pin(Palette(dark: true))
+    private static let lightPin = pin(Palette(dark: false))
+    private static func pin(_ palette: Palette) -> NSImage? {
+        let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
+            .applying(.init(paletteColors: [palette.muted]))
+        return NSImage(systemSymbolName: "pin.fill", accessibilityDescription: nil)?.withSymbolConfiguration(config)
     }
-    var selected = false {
-        didSet {
-            if number == nil { needsDisplay = true }
-            setAccessibilitySelected(selected)
-        }
-    }
-    private var showCategory = true
+
     private(set) var pinned = false
     private(set) var number: Int?
     var onContextMenu: ((Int, NSEvent) -> Void)?
@@ -168,7 +214,6 @@ final class Row: Control {
             title = item.name
             self.pinned = pinned
             self.number = number
-            if case .file = item.destination { showCategory = false } else { showCategory = true }
             if let number {
                 toolTip = item.name + "  ⌘\(number)"
                 setAccessibilityLabel("\(item.name), pinned application, Command \(number)")
@@ -183,43 +228,32 @@ final class Row: Control {
         if self.selected != selected { self.selected = selected }
     }
 
-    override func mouseEntered(with event: NSEvent) { hover = true }
-    override func mouseExited(with event: NSEvent) { hover = false }
     override func rightMouseDown(with event: NSEvent) { onContextMenu?(tag, event) }
 
     private func cachedImage(_ key: String, size: @autoclosure () -> NSSize,
                              draw: @escaping (NSRect) -> Void) -> NSImage {
         if let image = Self.images.object(forKey: key as NSString) { return image }
-        let image = NSImage(size: size(), flipped: true) { rect in
-            draw(rect)
-            return true
-        }
-        image.cacheMode = .always
+        let image = NSImage(rendering: size(), draw: draw)
         Self.images.setObject(image, forKey: key as NSString)
         return image
     }
 
     private func icon(size: CGFloat) -> NSImage {
-        // Keep only an app path or a file extension in the shared icon cache.
-        let key: String
-        let load: () -> NSImage
+        func scaled(_ key: String, _ load: @escaping @autoclosure () -> NSImage) -> NSImage {
+            cachedImage(key, size: NSSize(width: size, height: size)) { rect in
+                load().draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
+                            hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            }
+        }
         switch entry.destination {
         case .application(let url):
-            let path = url.path
-            key = "\(size):" + path
-            load = { NSWorkspace.shared.icon(forFile: path) }
+            return scaled("\(size):" + url.path, NSWorkspace.shared.icon(forFile: url.path))
         case .folder:
-            key = "folder"
-            load = { NSWorkspace.shared.icon(for: .folder) }
+            return scaled("folder", NSWorkspace.shared.icon(for: .folder))
         case .file(let url):
+            // Do not retain file paths in the shared icon cache.
             let ext = url.pathExtension
-            key = "file:" + ext
-            load = { NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data) }
-        }
-        return cachedImage(key, size: NSSize(width: size, height: size)) { rect in
-            let image = load()
-            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
-                       hints: [.interpolation: NSImageInterpolation.high.rawValue])
+            return scaled("file:" + ext, NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data))
         }
     }
 
@@ -234,24 +268,22 @@ final class Row: Control {
         return image
     }
 
-    private func drawPin(_ number: Int) {
-        icon(size: pinFrame.width).draw(in: pinFrame, from: .zero, operation: .sourceOver, fraction: 1,
-                                       respectFlipped: true, hints: nil)
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        label(String(number), pinFrame.maxX + 3, pinFrame.maxY - 11, font, palette.muted)
-    }
-
     override func draw(_ dirtyRect: NSRect) {
-        if let number { drawPin(number); return }
-        if selected || isHighlighted || hover {
-            rounded(bounds, 10, selected || isHighlighted ? palette.selection : palette.primary.withAlphaComponent(0.055))
-        }
+        super.draw(dirtyRect)
         let y = bounds.midY
-        icon(size: 26).draw(in: NSRect(x: 6, y: y - 13, width: 26, height: 26), from: .zero,
-                    operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        let frame = number == nil ? NSRect(x: 6, y: y - 13, width: 26, height: 26) : pinFrame
+        icon(size: frame.width).draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1,
+                                     respectFlipped: true, hints: nil)
+        if let number {
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            label(String(number), frame.maxX + 3, frame.maxY - 11, font, palette.muted)
+            return
+        }
         let font = type(14)
         var right = bounds.maxX - 9
-        if showCategory {
+        switch entry.destination {
+        case .file: break
+        case .folder, .application:
             let category = entry.destination.category
             let key = category + (palette.dark ? ".dark" : ".light")
             let image = cachedImage(key, size: NSSize(width: width(category, font) + 1, height: bounds.height)) {
@@ -263,14 +295,10 @@ final class Row: Control {
                        operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             right -= 16
         }
-        if pinned {
-            let config = NSImage.SymbolConfiguration(pointSize: 10, weight: .medium)
-                .applying(.init(paletteColors: [palette.muted]))
-            if let pin = NSImage(systemSymbolName: "pin.fill", accessibilityDescription: nil)?.withSymbolConfiguration(config) {
-                right -= pin.size.width
-                pin.draw(in: NSRect(x: right, y: y - pin.size.height / 2, width: pin.size.width, height: pin.size.height))
-                right -= 10
-            }
+        if pinned, let pin = palette.dark ? Self.darkPin : Self.lightPin {
+            right -= pin.size.width
+            pin.draw(in: NSRect(x: right, y: y - pin.size.height / 2, width: pin.size.width, height: pin.size.height))
+            right -= 10
         }
         let used = label(entry.name, 42, y, font, palette.primary, limit: right - 42, middle: true)
         let start = 42 + used + 11
@@ -286,5 +314,80 @@ final class Fade: Canvas {
     override func draw(_ dirtyRect: NSRect) {
         let bg = palette.background
         NSGradient(colors: [bg.withAlphaComponent(0), bg.withAlphaComponent(0.85), bg])?.draw(in: bounds, angle: 90)
+    }
+}
+
+extension NSTextField {
+    func setupSearch(size: CGFloat, delegate: NSTextFieldDelegate) {
+        isBordered = false
+        drawsBackground = false
+        focusRingType = .none
+        font = .systemFont(ofSize: size)
+        cell?.usesSingleLineMode = true
+        cell?.isScrollable = true
+        isAutomaticTextCompletionEnabled = false
+        self.delegate = delegate
+    }
+
+    func focusSearch(cursor: NSColor) {
+        window?.makeFirstResponder(self)
+        guard let editor = currentEditor() as? NSTextView else { return }
+        editor.insertionPointColor = cursor
+        editor.isAutomaticTextReplacementEnabled = false
+        editor.isAutomaticSpellingCorrectionEnabled = false
+        editor.isAutomaticQuoteSubstitutionEnabled = false
+        editor.isAutomaticDashSubstitutionEnabled = false
+        editor.isContinuousSpellCheckingEnabled = false
+        editor.isAutomaticTextCompletionEnabled = false
+    }
+
+    // Accessory panels have no Edit menu to dispatch these Command shortcuts.
+    func edit(_ event: NSEvent) -> Bool {
+        guard let editor = currentEditor() as? NSTextView else { return false }
+        switch event.charactersIgnoringModifiers?.lowercased() {
+        case "a": editor.selectAll(nil)
+        case "c": editor.copy(nil)
+        case "v": editor.paste(nil)
+        case "x": editor.cut(nil)
+        case "z": editor.undoManager?.undo()
+        default: return false
+        }
+        return true
+    }
+}
+
+// Keep overlapping rows in place and reuse controls leaving either results viewport.
+final class RowPool<Button: Control> {
+    private(set) var buttons: [Int: Button] = [:]
+    private(set) var displayed = 0..<0
+
+    func update(in list: ResultList, count: Int, scrolling: Bool = false, frame: (Int) -> NSRect,
+                make: () -> Button, configure: (Button, Int) -> Void) {
+        var first = 0, end = count
+        if !list.exposesAllRows, let bounds = list.superview?.bounds {
+            while first < end {
+                let mid = (first + end) / 2
+                if frame(mid).maxY <= bounds.minY { first = mid + 1 }
+                else { end = mid }
+            }
+            while end < count && frame(end).minY < bounds.maxY { end += 1 }
+        }
+        let range = first..<end
+        if scrolling && range == displayed { return }
+        var spare: [Button] = []
+        for i in displayed.reversed() where !range.contains(i) {
+            if let row = buttons.removeValue(forKey: i) { spare.append(row) }
+        }
+        for i in range {
+            if scrolling && displayed.contains(i) { continue }
+            let row = buttons[i] ?? spare.popLast() ?? make()
+            if row.superview == nil { list.addSubview(row) }
+            if row.tag != i { row.hover = false; row.tag = i }
+            row.frame = frame(i)
+            buttons[i] = row
+            configure(row, i)
+        }
+        for row in spare { row.removeFromSuperview() }
+        displayed = range
     }
 }

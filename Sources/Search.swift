@@ -18,7 +18,7 @@ struct SearchQuery {
 
     init(_ input: String) {
         var value = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let quotes: Set<Character> = ["\"", "“", "”"]
+        let quotes = "\"“”"
         finder = value.first.map(quotes.contains) ?? false
         if finder {
             value.removeFirst()
@@ -57,11 +57,8 @@ enum Destination: Equatable {
     }
 
     var action: String {
-        switch self {
-        case .application: return "Open Application"
-        case .folder: return "Open Folder"
-        case .file: return "Show in Finder"
-        }
+        if case .file = self { return "Show in Finder" }
+        return "Open " + category
     }
 }
 
@@ -75,28 +72,18 @@ struct Entry: Equatable {
     fileprivate let isASCII: Bool
     fileprivate let nameLength: Int
     fileprivate let nameMask: UInt64
-    fileprivate let folderKey: FolderKey?
-
-    // Hash Unicode paths once on the background scan. Equality still checks the full path.
-    fileprivate struct FolderKey: Hashable {
-        let path: String
-        let pathHash: Int
-
-        init(_ url: URL) {
-            path = url.path
-            pathHash = path.hashValue
-        }
-
-        func hash(into hasher: inout Hasher) { hasher.combine(pathHash) }
-    }
+    let folderPath: String?
+    let depth: Int
 
     init(_ name: String, _ destination: Destination, detail: String = "") {
         self.name = name
         self.destination = destination
         self.detail = detail
         normalizedName = Search.normalized(name)
-        if case .folder(let url) = destination { folderKey = FolderKey(url) }
-        else { folderKey = nil }
+        if case .folder(let url) = destination { folderPath = url.path }
+        else { folderPath = nil }
+        // Folder URLs are absolute. Count separators once instead of splitting paths at every tie.
+        depth = folderPath?.utf8.reduce(0) { $1 == UInt8(ascii: "/") ? $0 + 1 : $0 } ?? 0
         isASCII = normalizedName.utf8.allSatisfy { $0 < 128 }
         nameMask = Search.characterMask(normalizedName, ascii: isASCII)
         nameLength = name.count
@@ -128,12 +115,17 @@ enum Search {
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     }
 
-    // Every match (including initials) needs all the query's scalars. Canonical
-    // decomposition keeps equivalent spellings together. Shared bits only cause
-    // extra scoring, never a match on their own.
+    // Canonical decomposition keeps equivalent spellings together. Shared bits only
+    // cause extra scoring, never a match on their own.
     fileprivate static func characterMask(_ value: String, ascii: Bool) -> UInt64 {
-        if ascii { return value.utf8.reduce(0) { $0 | (1 &<< $1) } }
-        return value.decomposedStringWithCanonicalMapping.unicodeScalars.reduce(0) { $0 | (1 &<< $1.value) }
+        // Keep letters and digits in separate slots for numbered filenames.
+        func bit(_ n: UInt32) -> UInt64 {
+            if (97...122).contains(n) { return 1 &<< (n - 97) }
+            if (48...57).contains(n) { return 1 &<< (26 + n - 48) }
+            return 1 &<< (36 + n % 28)
+        }
+        if ascii { return value.utf8.reduce(0) { $0 | bit(UInt32($1)) } }
+        return value.decomposedStringWithCanonicalMapping.unicodeScalars.reduce(0) { $0 | bit($1.value) }
     }
 
     private static func isWordByte(_ byte: UInt8) -> Bool {
@@ -180,9 +172,9 @@ enum Search {
     }
 
     static func sections(query: SearchQuery, scope: Scope, catalog: AppCatalog, matches: [Entry],
-                         pins: Pins) -> [Section] {
-        let term = normalized(query.term)
+                         pins: Pins, showPinnedApps: Bool = true) -> [Section] {
         if query.finder && query.text.isEmpty { return [] }
+        let term = normalized(query.term)
         let browsing = query.directory != nil
         let ascii = term.utf8.allSatisfy { $0 < 128 }
         let bytes = ascii ? Array(term.utf8) : []
@@ -195,7 +187,8 @@ enum Search {
         }
 
         func ranked(_ items: [Entry], apps: Bool = false, include: (Entry) -> Bool = { _ in true }) -> [Entry] {
-            if term.isEmpty && !browsing { return apps ? items : items.filter(include) }
+            if apps && term.isEmpty && !browsing { return items }
+            var paths = Set<String>()
             typealias Match = (index: Int, rank: Int, length: Int)
             func before(_ a: Match, _ b: Match) -> Bool {
                 if a.rank != b.rank { return a.rank < b.rank }
@@ -203,32 +196,33 @@ enum Search {
                 // AppCatalog is already in localized name order.
                 if apps { return a.index < b.index }
                 let x = items[a.index], y = items[b.index]
-                if !term.isEmpty, case .folder(let left) = x.destination, case .folder(let right) = y.destination {
+                if !term.isEmpty && x.folderPath != nil {
+                    if x.normalizedName.utf8.elementsEqual(y.normalizedName.utf8) { return x.depth < y.depth }
                     let order = x.normalizedName.localizedStandardCompare(y.normalizedName)
-                    if order != .orderedSame { return order == .orderedAscending }
-                    return left.pathComponents.count < right.pathComponents.count
+                    return order == .orderedSame ? x.depth < y.depth : order == .orderedAscending
                 }
                 return x.name.localizedStandardCompare(y.name) == .orderedAscending
             }
 
             let limit = 100
             var best = [Match]()
-            for i in items.indices where include(items[i]) {
-                guard items[i].nameMask & mask == mask else { continue }
+            for i in items.indices {
+                guard items[i].nameMask & mask == mask, include(items[i]) else { continue }
                 guard let rank = term.isEmpty ? 0 : score(items[i], term, bytes: bytes, singleWord: singleWord) else { continue }
                 let candidate: Match = (i, rank, term.isEmpty ? 0 : items[i].nameLength)
+                // Only hash folder paths for candidates that could make the visible top 100.
+                let full = browsing && best.count == limit
+                if full && !before(candidate, best[limit - 1]) { continue }
+                if let path = items[i].folderPath, !paths.insert(path).inserted { continue }
                 if !browsing {
                     best.append(candidate)
                     continue
                 }
+                if full { best.removeLast() }
 
-                // Only 100 items per section are visible when browsing. Insert after
-                // equal keys to preserve the same tie order as a full stable sort.
-                if best.count == limit {
-                    guard before(candidate, best[limit - 1]) else { continue }
-                    best.removeLast()
-                }
+                // Insert after equal keys to preserve the order of a stable sort.
                 var low = 0, high = best.count
+                if let first = best.first, before(candidate, first) { high = 0 }
                 while low < high {
                     let mid = (low + high) / 2
                     if before(candidate, best[mid]) { high = mid }
@@ -236,12 +230,12 @@ enum Search {
                 }
                 best.insert(candidate, at: low)
             }
-            if !browsing { best.sort(by: before) }
+            if !browsing && !term.isEmpty { best.sort(by: before) }
             return best.map { items[$0.index] }
         }
 
         if !browsing && term.isEmpty && scope == .all {
-            section("Applications", pins.applications(in: catalog))
+            if showPinnedApps { section("Applications", pins.applications(in: catalog)) }
             section("Folders", pins.folders)
         } else if scope == .apps {
             section("Applications", ranked(catalog.all, apps: true))
@@ -251,12 +245,8 @@ enum Search {
                 // Scoped results must never include unrelated pins or home folders.
                 let local = !browsing && query.shouldSearchFiles(in: scope) ? catalog.homeFolders : []
                 let pinned = browsing ? [] : pins.folders
-                var paths = Set<Entry.FolderKey>()
                 let candidates = browsing ? matches : pinned + local + matches
-                section("Folders", ranked(candidates) {
-                    guard let path = $0.folderKey else { return false }
-                    return paths.insert(path).inserted
-                })
+                section("Folders", ranked(candidates) { $0.folderPath != nil })
             }
             if scope != .folders {
                 section("Files", ranked(matches) {
@@ -350,11 +340,7 @@ final class FileSearch: NSObject {
         search.notificationBatchingInterval = 0.12
         NotificationCenter.default.addObserver(self, selector: #selector(finished),
             name: .NSMetadataQueryDidFinishGathering, object: search)
-        if !search.start() {
-            let done = completion
-            cancel()
-            done?([], false)
-        }
+        if !search.start() { finish([], success: false) }
     }
 
     static let folderKeys: Set<URLResourceKey> = [.isDirectoryKey, .isPackageKey, .isSymbolicLinkKey]
@@ -412,8 +398,12 @@ final class FileSearch: NSObject {
             if entries.count == 100 { break }
         }
         query.enableUpdates()
+        finish(entries, success: true)
+    }
+
+    private func finish(_ entries: [Entry], success: Bool) {
         let done = completion
         cancel()
-        done?(entries, true)
+        done?(entries, success)
     }
 }

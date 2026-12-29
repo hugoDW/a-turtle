@@ -9,10 +9,16 @@ private let shortcuts: [(title: String, modifiers: Int)] = [
     ("⌃⌥Space", controlKey | optionKey)
 ]
 
+private enum HotKey: UInt32 {
+    case launcher = 1, clipboard
+
+    var eventID: EventHotKeyID { EventHotKeyID(signature: 0x4154524C, id: rawValue) }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let launcher = Launcher()
+    private let launcher = Launcher(clipboard: ClipboardHistory(defaults: .standard))
     private var status: NSStatusItem!
-    private var hotKey: EventHotKeyRef?
+    private var hotKeys: [HotKey: EventHotKeyRef] = [:]
     private var handler: EventHandlerRef?
     private var scanning = false
 
@@ -32,57 +38,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var key = EventHotKeyID()
             let result = GetEventParameter(event, EventParamName(kEventParamDirectObject),
                 EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &key)
-            guard result == noErr, key.signature == 0x4154524C else { return OSStatus(eventNotHandledErr) }
-            Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue().toggle()
+            guard result == noErr, let shortcut = HotKey(rawValue: key.id),
+                  key.signature == shortcut.eventID.signature else { return OSStatus(eventNotHandledErr) }
+            let delegate = Unmanaged<AppDelegate>.fromOpaque(context).takeUnretainedValue()
+            switch shortcut {
+            case .launcher: delegate.toggle(fromShortcut: true)
+            case .clipboard: delegate.launcher.toggleClipboard()
+            }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
         launcher.shortcutOptions = shortcuts.map(\.title)
-        launcher.onShortcutChange = { [weak self] index in
-            if self?.register(index) == false { self?.shortcutWarning() }
-        }
-        let preferred = UserDefaults.standard.integer(forKey: "shortcut")
-        if installed != noErr || !register(preferred) { shortcutWarning() }
+        launcher.onShortcutChange = { [weak self] index in self?.setShortcut(index) }
+        if installed == noErr {
+            setShortcut(UserDefaults.standard.integer(forKey: "shortcut"))
+            if !register(.clipboard, key: kVK_ANSI_V, modifiers: cmdKey | shiftKey) {
+                warn("⌘⇧V is unavailable. You can still open Clipboard History from Turtle’s menu bar icon.")
+            }
+        } else { warn("Use the menu bar icon to open Turtle.") }
         reload()
         if !atLogin { launcher.show() }
-        let workspace = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-            workspace.addObserver(self, selector: #selector(appsChanged), name: name, object: nil)
-        }
     }
 
-    private func register(_ index: Int) -> Bool {
-        guard shortcuts.indices.contains(index) else { return false }
-        let choice = shortcuts[index]
-        if choice.title == launcher.shortcut { return true }
+    private func register(_ action: HotKey, key: Int, modifiers: Int) -> Bool {
         var ref: EventHotKeyRef?
-        let code = RegisterEventHotKey(UInt32(kVK_Space), UInt32(choice.modifiers),
-                                      EventHotKeyID(signature: 0x4154524C, id: UInt32(index)),
-                                      GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &ref)
-        guard code == noErr else { return false }
-        if let old = hotKey { UnregisterEventHotKey(old) }
-        hotKey = ref
-        launcher.shortcut = choice.title
-        status.button?.toolTip = "Turtle  " + choice.title + "  ·  Right-click for settings"
-        UserDefaults.standard.set(index, forKey: "shortcut")
+        let code = RegisterEventHotKey(UInt32(key), UInt32(modifiers), action.eventID,
+                                       GetApplicationEventTarget(), UInt32(kEventHotKeyExclusive), &ref)
+        guard code == noErr, let ref else { return false }
+        if let old = hotKeys.updateValue(ref, forKey: action) { UnregisterEventHotKey(old) }
         return true
     }
 
-    private func shortcutWarning() {
-        let alert = NSAlert()
-        alert.messageText = "Shortcut unavailable"
-        alert.informativeText = "Release the shortcut in Spotlight or the other app using it, then right-click the turtle in the menu bar to retry or choose another shortcut."
-        alert.runModal()
+    private func setShortcut(_ index: Int) {
+        let index = shortcuts.indices.contains(index) ? index : 0
+        let choice = shortcuts[index]
+        guard choice.title != launcher.shortcut else { return }
+        guard register(.launcher, key: kVK_Space, modifiers: choice.modifiers) else {
+            return warn("Release the shortcut in Spotlight or the other app using it, then right-click Turtle to retry or choose another shortcut.")
+        }
+        launcher.shortcut = choice.title
+        status.button?.toolTip = "Turtle  " + choice.title + "  ·  Right-click for settings"
+        UserDefaults.standard.set(index, forKey: "shortcut")
     }
 
-    @objc private func appsChanged() {
-        if launcher.panel.isVisible { reload() }
+    private func warn(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "Shortcut unavailable"
+        alert.informativeText = message
+        alert.runModal()
     }
 
     private func reload() {
         guard !scanning else { return }
         scanning = true
+        let previous = launcher.catalog
         DispatchQueue.global(qos: .userInitiated).async {
-            let catalog = AppCatalog.load()
+            let catalog = previous.refreshed()
             DispatchQueue.main.async {
                 self.scanning = false
                 self.launcher.setCatalog(catalog)
@@ -90,9 +100,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func toggle() {
-        if !launcher.panel.isVisible { reload() }
-        launcher.toggle()
+    private func toggle(fromShortcut: Bool = false) {
+        if launcher.panel.isVisible { return launcher.hide() }
+        reload()
+        launcher.show(fromCommandSpace: fromShortcut && launcher.shortcut == shortcuts[0].title)
     }
 
     @objc private func menuClick() {
@@ -103,12 +114,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        reload()
         launcher.show()
         return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        if let hotKey { UnregisterEventHotKey(hotKey) }
+        for key in hotKeys.values { UnregisterEventHotKey(key) }
         if let handler { RemoveEventHandler(handler) }
     }
 }

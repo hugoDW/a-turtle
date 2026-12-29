@@ -6,36 +6,38 @@ struct FolderListing {
 
     enum Failure: Error { case unknownRoot([Entry]), unavailable }
 
-    // Only descend into visible, ordinary folders. Never interpret user input as a filesystem path.
+    // Validate each component before descending. Never follow links, hidden folders or packages.
     static func read(_ components: [String], home: URL = Search.home) throws -> FolderListing {
         var folder = home
-        var parts = components[...]
-        let rooted = parts.first == "~"
-        if rooted { parts.removeFirst() }
+        let rooted = components.first == "~"
+        let parts = components.dropFirst(rooted ? 1 : 0)
         for (index, part) in parts.enumerated() {
             try Task.checkCancellation()
             let name = Search.normalized(part)
             guard !name.isEmpty, name.unicodeScalars.first != ".", !name.hasSuffix(".app"),
+                  !part.utf8.contains(UInt8(ascii: "/")), !part.utf8.contains(0),
                   !(index == 0 && name == "library") else { throw Failure.unavailable }
+
+            // An exact component needs one metadata lookup, even in a very large parent.
+            let child = folder.appendingPathComponent(part, isDirectory: true)
+            if let info = try? child.resourceValues(forKeys: [.nameKey, .isHiddenKey]),
+               let actual = info.name, Search.normalized(actual) == name {
+                guard info.isHidden == false, FileSearch.isPlainFolder(child) else { throw Failure.unavailable }
+                folder.appendPathComponent(actual, isDirectory: true)
+                continue
+            }
+            // Fall back to the same case- and accent-insensitive matching as search.
             let children = try FileManager.default.contentsOfDirectory(at: folder,
                 includingPropertiesForKeys: [.nameKey], options: [.skipsHiddenFiles])
-            let exact = try children.first {
+            let match = try children.first { url in
                 try Task.checkCancellation()
-                return ($0 as NSURL).resourceValue(.nameKey) as? String == part
-            } ?? children.first {
-                try Task.checkCancellation()
-                guard let candidate = ($0 as NSURL).resourceValue(.nameKey) as? String else { return false }
+                guard let candidate = (url as NSURL).resourceValue(.nameKey) as? String else { return false }
                 return Search.normalized(candidate) == name
             }
-            if let exact {
-                guard FileSearch.isPlainFolder(exact) else { throw Failure.unavailable }
-                folder = exact
-            } else if index == 0 && !rooted {
-                // The app catalog may still be loading. Use the home directory we just read.
+            if let match, FileSearch.isPlainFolder(match) { folder = match }
+            else if match == nil && index == 0 && !rooted {
                 throw Failure.unknownRoot(FileSearch.homeFolders(in: children, home: home))
-            } else {
-                throw Failure.unavailable
-            }
+            } else { throw Failure.unavailable }
         }
         try Task.checkCancellation()
         var keys: [URLResourceKey] = [.nameKey, .fileResourceTypeKey]
@@ -75,7 +77,6 @@ struct FolderListing {
         defer { closedir(stream) }
         var directories = 0
         for _ in 0..<128 {
-            // Small listings often include just the two directory entries for . and ..
             guard let item = readdir(stream) else { return directories > 2 }
             if item.pointee.d_type == DT_DIR { directories += 1 }
             if directories >= 10 { return true }
@@ -86,15 +87,15 @@ struct FolderListing {
     // Prefer exact names, even deep in the index. Only correct an unambiguous single edit.
     static func resolve(_ name: String, candidates: [Entry]) -> URL? {
         let term = Search.normalized(name)
-        let folders = candidates.filter { if case .folder = $0.destination { return true }; return false }
-        let exact = folders.lazy.filter { $0.normalizedName == term }
-            .map { (url: $0.destination.url, depth: $0.destination.url.pathComponents.count) }
-        if let match = exact.min(by: { $0.depth < $1.depth }) { return match.url }
-        guard term.count >= 4 else { return nil }
+        let folders = candidates.lazy.filter { $0.folderPath != nil }
+        let exact = folders.filter { $0.normalizedName == term }
+        if let match = exact.min(by: { $0.depth < $1.depth }) { return match.destination.url }
+        let length = term.count
+        guard length >= 4 else { return nil }
         var nearby: URL?
         for item in folders {
             let other = item.normalizedName
-            guard abs(other.count - term.count) <= 1 else { continue }
+            guard abs(other.count - length) <= 1 else { continue }
             let prefix = zip(term, other).prefix { $0 == $1 }.count
             let left = term.dropFirst(prefix), right = other.dropFirst(prefix)
             guard left.dropFirst(left.count >= right.count ? 1 : 0) ==

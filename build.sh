@@ -8,7 +8,7 @@ name="$(plutil -extract CFBundleExecutable raw Info.plist)"
 swiftc -target "$target" Sources/Pixel.swift Tools/Icon.swift -o .build/icon
 .build/icon
 iconutil --convert icns .build/AppIcon.iconset -o ".build/$name.icns"
-swiftc -O -target "$target" Sources/*.swift -o ".build/$name"
+swiftc -O -whole-module-optimization -target "$target" Sources/*.swift -o ".build/$name"
 # Sign before copying the app into a directory managed by Finder or a file provider.
 stage="$(mktemp -d "${TMPDIR:-/tmp}/turtle.XXXXXXXX")"
 trap 'rm -rf -- "$stage"' EXIT

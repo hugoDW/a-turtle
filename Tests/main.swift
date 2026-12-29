@@ -166,7 +166,8 @@ func checkListing() throws {
     let topLevel = try FolderListing.read(["~"], home: base)
     precondition(Set(topLevel.entries.map(\.name)) == ["My Projects", "Empty", "Downloads"])
     precondition(listing.entries.allSatisfy { $0.detail == (project.path as NSString).abbreviatingWithTildeInPath })
-    for path in [[".."], [".hidden"], ["library"], ["test.app"], ["missing"], ["my projects", "Link"]] {
+    for path in [[".."], [".hidden"], ["library"], ["test.app"], ["missing"], ["my projects", "Link"],
+                 ["My Projects/Design Files"], ["My Projects\0ignored"], ["../Downloads"]] {
         precondition((try? FolderListing.read(path, home: base)) == nil)
     }
     pins.toggle(folder)
@@ -182,6 +183,15 @@ func checkListing() throws {
     precondition(results(browse, empty).isEmpty)
 
     // Revalidate the destination if a folder is replaced between listing and opening.
+    let accented = base.appendingPathComponent("Résumé")
+    try manager.createDirectory(at: accented, withIntermediateDirectories: false)
+    let folded = try FolderListing.read(["resume"], home: base)
+    precondition(folded.url.lastPathComponent == "Résumé")
+    var hidden = accented
+    var attributes = URLResourceValues()
+    attributes.isHidden = true
+    try hidden.setResourceValues(attributes)
+    precondition((try? FolderListing.read(["Résumé"], home: base)) == nil)
     let replaced = topLevel.entries.first { $0.name == "Empty" }!.destination.url
     try manager.removeItem(at: replaced)
     try manager.createSymbolicLink(at: replaced, withDestinationURL: design)
@@ -208,6 +218,12 @@ func press(_ key: UInt16, _ flags: NSEvent.ModifierFlags = [], characters: Strin
     let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
         windowNumber: panel.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
         isARepeat: false, keyCode: key)!
+    panel.sendEvent(event)
+}
+func command(_ held: Bool) {
+    let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: held ? .command : [],
+        timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+        isARepeat: false, keyCode: 55)!
     panel.sendEvent(event)
 }
 func snapshot(_ name: String) throws {
@@ -286,8 +302,14 @@ chooseAction("Pin Application")
 precondition(rows().first?.pinned == true)
 input.stringValue = ""
 launcher.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+precondition(rows().isEmpty && panel.frame.height == compactHeight)
+command(true)
 precondition(rows().first?.entry == fixtures[1])
+command(false)
+precondition(rows().isEmpty && panel.frame.height == compactHeight)
+command(true)
 press(35, .command, characters: "p")
+command(false)
 precondition(!pins.contains(fixtures[1]))
 pins.toggle(folder)
 launcher.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
@@ -306,6 +328,8 @@ func checkGrid() throws {
     for item in order { pins.toggle(item) }
     pins.toggle(folder)
     typeQuery("")
+    precondition(rows().map { $0.entry! } == [folder])
+    command(true)
     precondition(rows().compactMap(\.number) == Array(1...7))
     precondition(rows().map { $0.entry! } == order + [folder])
     precondition(rows()[3].frame.minY == rows()[0].frame.minY)
@@ -352,13 +376,20 @@ func checkGrid() throws {
     precondition(Pins(defaults: defaults).applications(in: sampleCatalog) == rearranged)
     precondition(pins.folders == [folder])
     var opened: [URL] = []
+    var revealed: [URL] = []
     let original = launcher.openApplication
+    let originalFinder = launcher.showInFinder
     launcher.openApplication = { opened.append($0) }
-    defer { launcher.openApplication = original }
+    launcher.showInFinder = { revealed.append($0) }
+    defer {
+        launcher.openApplication = original
+        launcher.showInFinder = originalFinder
+    }
     press(22, .command, characters: "6")
     precondition(opened == [order[0].destination.url])
     opened = []
     typeQuery("")
+    command(true)
     mouse(.leftMouseDown, at: 5)
     mouse(.leftMouseDragged, at: 2)
     mouse(.leftMouseDragged, at: 4)
@@ -370,15 +401,30 @@ func checkGrid() throws {
     mouse(.leftMouseUp, at: 2)
     precondition(opened == [order[2].destination.url])
     opened = []
+    typeQuery(order[3].name)
+    let finderAction = launcher.actionsMenu().item(withTitle: "Show in Finder")!
+    precondition(finderAction.keyEquivalent == "\r" && finderAction.keyEquivalentModifierMask == .command)
+    press(36, .command, characters: "\r")
+    precondition(revealed == [order[3].destination.url] && opened.isEmpty && rows().isEmpty)
+    command(true)
     typeQuery("")
-    press(124)
-    press(125)
+    press(124, .command)
+    press(76, .command, characters: "\u{3}")
+    precondition(revealed.last == order[1].destination.url && opened.isEmpty && rows().isEmpty)
+    typeQuery(order[3].name)
+    press(36, characters: "\r")
+    precondition(opened == [order[3].destination.url] && revealed.count == 2)
+    opened = []
+    command(true)
+    typeQuery("")
+    press(124, .command)
+    press(125, .command)
     precondition(rows()[5].selected)
-    press(125)
+    press(125, .command)
     precondition(rows().last!.selected)
-    press(126)
+    press(126, .command)
     precondition(rows()[6].selected)
-    press(123)
+    press(123, .command)
     press(35, .command, characters: "p")
     precondition(rows()[5].entry == order[6] && rows()[5].number == 6)
     precondition(!pins.contains(order[5]))
@@ -400,20 +446,51 @@ func checkGrid() throws {
     }
     for item in many { pins.toggle(item) }
     launcher.setCatalog(AppCatalog(many))
-    typeQuery("")
+    // A quick opening chord must never flash the grid. A later Command press is immediate.
+    func waitForRevealWindow() {
+        // Wait for the main queue to process timers past the 300 ms reveal delay.
+        var elapsed = false
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(350)) { elapsed = true }
+        let deadline = Date().addingTimeInterval(2)
+        while !elapsed && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        precondition(elapsed)
+    }
+    panel.alphaValue = 0
+    launcher.show(fromCommandSpace: true)
+    command(true)
+    precondition(rows().isEmpty && panel.frame.height == compactHeight)
+    command(false)
+    waitForRevealWindow()
+    precondition(panel.isVisible && rows().isEmpty)
+    command(true)
+    precondition(rows().first?.number == 1)
+    command(false)
+    precondition(rows().isEmpty)
+    launcher.hide()
+    // A number can start during the delay and finish after the grid appears.
+    launcher.show(fromCommandSpace: true)
+    command(true)
     press(18, .command, characters: "1")
-    precondition(opened.count == 1)
+    precondition(opened.count == 1 && rows().isEmpty)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+    precondition(rows().isEmpty)
+    waitForRevealWindow()
+    precondition(rows().first?.number == 1)
     rescan(many)
     press(19, .command, characters: "2")
     precondition(opened.count == 2 && opened.last == many[11].destination.url)
-    typeQuery("")
+    panel.alphaValue = 0
+    launcher.show(fromCommandSpace: true)
+    command(true)
     press(19, .command, characters: "2")
-    let release = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [], timestamp: 0,
-        windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
-        isARepeat: false, keyCode: 55)!
-    panel.sendEvent(release)
+    command(false)
+    panel.alphaValue = 1
     precondition(opened.count == 3 && opened.last == many[1].destination.url)
     typeQuery("")
+    command(true)
+    precondition(rows().first?.number == 1)
     press(19, .command, characters: "2")
     press(29, .command, characters: "0")
     precondition(opened.count == 4 && opened.last == many.last!.destination.url)
@@ -425,9 +502,11 @@ func checkGrid() throws {
         for item in apps { pins.toggle(item) }
         launcher.setCatalog(installed)
         typeQuery("")
+        command(true)
         try snapshot("grid")
         launcher.chooseTheme(.light, save: false)
         try snapshot("grid-light")
+        command(false)
         for item in apps { pins.toggle(item) }
     }
     typeQuery("")
@@ -518,6 +597,176 @@ if FileSearch.entry(path: checkout.path, isFolder: true, scope: .all) != nil {
     typeQuery("")
     precondition(rows().isEmpty)
 }
+func checkClipboard() throws {
+    // All reads and writes in this test go to an isolated pasteboard.
+    let board = NSPasteboard.withUniqueName()
+    defer { board.releaseGlobally() }
+    let history = ClipboardHistory(board: board, defaults: defaults)
+    let browser = Launcher(pins: pins, clipboard: history)
+    let window = browser.panel
+    let original = window.contentView!
+    browser.chooseTheme(.dark, save: false)
+    window.alphaValue = 0
+    browser.show()
+    let height = window.frame.height
+    func key(_ key: UInt16, _ flags: NSEvent.ModifierFlags = [], _ text: String = "") {
+        window.sendEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, characters: text, charactersIgnoringModifiers: text,
+            isARepeat: false, keyCode: key)!)
+    }
+    func record(_ string: String, marker: String? = nil, source: String? = nil) {
+        let item = NSPasteboardItem()
+        item.setString(string, forType: .string)
+        if let marker { item.setString("1", forType: .init(marker)) }
+        if let source { item.setString(source, forType: .init("org.nspasteboard.source")) }
+        board.clearContents()
+        precondition(board.writeObjects([item]))
+        history.checkForChanges()
+    }
+    func shot(_ name: String) throws {
+        guard CommandLine.arguments.contains("--previews") else { return }
+        let content = window.contentView!
+        content.layoutSubtreeIfNeeded()
+        let image = content.bitmapImageRepForCachingDisplay(in: content.bounds)!
+        content.cacheDisplay(in: content.bounds, to: image)
+        try image.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: ".build/clipboard-" + name + ".png"))
+    }
+    record("before consent")
+    precondition(!history.enabled && history.items.isEmpty)
+    key(9, [.command, .shift], "v")
+    precondition(window.contentView is ClipboardView)
+    try shot("start")
+    key(36)
+    history.checkForChanges()
+    precondition(history.enabled && history.items.isEmpty)
+    for marker in ["org.nspasteboard.TransientType", "org.nspasteboard.ConcealedType", "org.nspasteboard.AutoGeneratedType"] {
+        record("excluded", marker: marker)
+    }
+    record("excluded", source: "com.apple.Passwords")
+    precondition(history.items.isEmpty)
+    record("hello@example.org")
+    record("Today's notes\nSecond line")
+    record("https://example.org")
+    record("#FFC531")
+    record("#56C2FF")
+    record("#59D499")
+    record("#FF6363")
+    record("#FF6363", source: "com.example.Editor")
+    precondition(history.items.first?.source == "com.example.Editor")
+    precondition(history.items.map(\.kind) == [.color, .color, .color, .color, .link, .text, .email])
+    precondition(ClipKind.classify("#ABC") == .color && ClipKind.classify("#12345g") == .text)
+    precondition(history.items[0].color != nil)
+    try shot("color")
+    let colors = window.contentView as! ClipboardView
+    let popup = colors.menuPopup
+    var nextFilter = "Colors"
+    colors.menuPopup = { menu, _ in
+        let item = menu.item(withTitle: nextFilter)!
+        precondition(NSApp.sendAction(item.action!, to: item.target, from: item))
+    }
+    key(35, .command, "p")
+    let list = colors.subviews.compactMap { $0 as? NSScrollView }.first!.documentView!
+    precondition(list.subviews.compactMap { $0 as? NSButton }.count == 4)
+    nextFilter = "All Types"
+    key(35, .command, "p")
+    precondition(list.subviews.compactMap { $0 as? NSButton }.count == 7)
+    var hasCopyAction = false
+    colors.menuPopup = { menu, _ in hasCopyAction = menu.item(withTitle: "Copy to Clipboard") != nil }
+    key(40, .command, "k")
+    precondition(hasCopyAction)
+    colors.menuPopup = popup
+    key(53)
+    precondition(window.contentView === original && window.frame.height == height)
+    let menu = browser.actionsMenu()
+    let item = menu.item(withTitle: "Clipboard History")!
+    precondition(NSApp.sendAction(item.action!, to: item.target, from: item))
+    let clipView = window.contentView as! ClipboardView
+    let search = clipView.subviews.compactMap { $0 as? NSTextField }.first!
+    func filter(_ string: String) {
+        search.stringValue = string
+        clipView.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+    }
+    filter("Second line")
+    try shot("text")
+    key(36)
+    precondition(board.string(forType: .string) == "Today's notes\nSecond line")
+    precondition(!window.isVisible && window.contentView === original)
+    history.checkForChanges()
+    precondition(history.items.count == 7)
+    // The global shortcut should go straight to history with no launcher underneath.
+    browser.toggleClipboard()
+    precondition(window.isVisible && window.contentView is ClipboardView)
+    let direct = window.contentView!
+    precondition(direct.subviews.compactMap { $0 as? NSButton }.allSatisfy { $0.isHidden || $0.frame.maxY < 60 })
+    try shot("direct")
+    key(53)
+    precondition(!window.isVisible && window.contentView === original)
+    browser.toggleClipboard()
+    browser.toggleClipboard()
+    precondition(!window.isVisible && window.contentView === original)
+    browser.show()
+    browser.toggleClipboard()
+    key(125)
+    key(51, .command)
+    precondition(history.items.count == 6 && !history.items.contains { $0.title == "#FF6363" })
+    let files = ["/tmp/Turtle1.txt", "/tmp/Turtle2.txt"].map { URL(fileURLWithPath: $0) }
+    board.clearContents()
+    precondition(board.writeObjects(files as [NSURL]))
+    history.checkForChanges()
+    precondition(history.items.first?.content == .files(files))
+    precondition(history.copy(history.items.first!))
+    precondition(board.pasteboardItems?.count == 2)
+    let image = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 10, pixelsHigh: 8, bitsPerSample: 8,
+        samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+    let png = image.representation(using: .png, properties: [:])!
+    board.clearContents()
+    precondition(board.setData(png, forType: .png))
+    history.checkForChanges()
+    precondition(history.items[0].title == "Image (10×8)")
+    precondition(history.copy(history.items[0]) && board.data(forType: .png) == png)
+    key(53)
+    browser.hide()
+    history.clear()
+    precondition(history.items.isEmpty && board.data(forType: .png) == png)
+    for i in 1...105 { record("Clip \(i)") }
+    precondition(history.items.count == 100 && history.items.last?.title == "Clip 6")
+    browser.toggleClipboard()
+    let largeView = window.contentView as! ClipboardView
+    let content = largeView.subviews.compactMap { $0 as? NSScrollView }.first!.documentView as! ResultList
+    func visibleClips() -> [NSButton] { content.subviews.compactMap { $0 as? NSButton } }
+    precondition(visibleClips().count <= 11 && visibleClips().first?.tag == 0)
+    key(126)
+    precondition(visibleClips().contains { $0.tag == 99 })
+    key(51, .command)
+    precondition(history.items.count == 99 && history.items.last?.title == "Clip 7")
+    let accessibleClips = content.accessibilityChildren()!.compactMap { $0 as? NSButton }
+    precondition(accessibleClips.count == 99)
+    // A queued action for the now-deleted last row must not select an invalid index.
+    let removed = accessibleClips.last!
+    key(51, .command)
+    precondition(removed.superview == nil && history.items.count == 98)
+    precondition(NSApp.sendAction(removed.action!, to: removed.target, from: removed))
+    precondition(visibleClips().first { ($0 as? Control)?.selected == true }?.tag == 97)
+    key(53)
+    record("Résumé")
+    precondition(history.items.first?.matches("resume") == true)
+    record("Case Sensitive multi-line\nNew line")
+    precondition(history.items.first?.matches("line\nnew") == true)
+    board.clearContents()
+    precondition(board.setString("Timed copy", forType: .string))
+    let timeout = Date().addingTimeInterval(2)
+    while history.items.first?.title != "Timed copy" && Date() < timeout {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+    }
+    precondition(history.items.first?.title == "Timed copy")
+    let fresh = ClipboardHistory(board: board, defaults: defaults)
+    precondition(fresh.enabled && fresh.items.isEmpty)
+    history.setEnabled(false)
+    record("after")
+    precondition(history.items.isEmpty)
+}
+try checkClipboard()
+
 // Wait past the debounce so the actual Spotlight query starts. A sandbox can
 // deny the query, but even then macOS validates its predicate before returning.
 let fileSearch = FileSearch()
@@ -545,4 +794,4 @@ for (text, scope) in cases {
     precondition(finished, "Spotlight timed out")
 }
 if CommandLine.arguments.contains("--require-spotlight") { precondition(completed == cases.count) }
-print("Passed application and folder pinning, search, navigation and appearance checks. Spotlight available for \(completed)/\(cases.count) searches.")
+print("Passed pinning, search, navigation, appearance and clipboard checks. Spotlight available for \(completed)/\(cases.count) searches.")

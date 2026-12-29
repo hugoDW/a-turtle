@@ -62,12 +62,17 @@ measure("Update and draw panel offscreen, four keystrokes") { updatePanel(drawIn
 let installed = AppCatalog.load()
 launcher.setCatalog(installed)
 measure("Update and draw installed apps offscreen, four keystrokes") { updatePanel(drawInto: bitmap) }
+let command = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: .command,
+    timestamp: 0, windowNumber: launcher.panel.windowNumber, context: nil, characters: "",
+    charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55)!
 for app in installed.all.prefix(8) { pins.toggle(app) }
 typeQuery("")
+launcher.panel.sendEvent(command)
 let homeBitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
 measure("Rebuild and draw pinned home after dismissal") {
     launcher.hide()
     typeQuery("")
+    launcher.panel.sendEvent(command)
     view.layoutSubtreeIfNeeded()
     view.cacheDisplay(in: view.bounds, to: homeBitmap)
     return scroll.documentView!.subviews.compactMap { $0 as? Row }.count
@@ -137,6 +142,17 @@ measure("Search 10,000 multilingual files and folders", samples: 9) {
         .flatMap(\.entries).count
 }
 
+// A search across nested projects often finds different folders with the same name.
+let repeated = (0..<100).map { i in
+    let path = String(repeating: "Project/", count: i % 5) + String(i) + "/Reports"
+    return Entry("Reports", .folder(folder.appendingPathComponent(path, isDirectory: true)))
+}
+let reportQuery = SearchQuery("\"rep")
+measure("Rank 100 same-name folder hits") {
+    Search.sections(query: reportQuery, scope: .folders, catalog: catalog, matches: repeated, pins: pins)
+        .flatMap(\.entries).count
+}
+
 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 defer { try? FileManager.default.removeItem(at: base) }
 for file in files.prefix(1000) { try Data().write(to: file.destination.url) }
@@ -154,7 +170,14 @@ try measure("Read 1,000 files and 250 folders from disk", samples: 9) {
     try FolderListing.read(["Downloads"], home: base).entries.count
 }
 
-measure("Reload installed apps", samples: 9) { AppCatalog.load().all.count }
+measure("Full installed app scan", samples: 9) { AppCatalog.load().all.count }
+measure("Refresh unchanged app catalog", samples: 9) {
+    #if CATALOG_REFRESH
+    installed.refreshed().all.count
+    #else
+    AppCatalog.load().all.count
+    #endif
+}
 
 // Folder browsing is restricted to visible directories under the user's home.
 let sources = checkout.appendingPathComponent("Sources", isDirectory: true)
@@ -171,3 +194,62 @@ if FileSearch.entry(path: sources.path, isFolder: true, scope: .folders) != nil 
         return count!
     }
 }
+
+// Enter an exact child of a large directory. Only the child's contents are needed.
+let child = folder.appendingPathComponent("Receipts", isDirectory: true)
+try FileManager.default.createDirectory(at: child, withIntermediateDirectories: false)
+try Data().write(to: child.appendingPathComponent("January.pdf"))
+try measure("Enter a folder among 1,250 siblings", samples: 15) {
+    try FolderListing.read(["Downloads", "Receipts"], home: base).entries.count
+}
+
+#if CLIPBOARD
+// Exercise clipboard filtering without ever reading or writing the user's clipboard.
+let board = NSPasteboard.withUniqueName()
+defer { board.releaseGlobally() }
+let history = ClipboardHistory(board: board)
+history.setEnabled(true)
+for i in 1...100 {
+    board.clearContents()
+    precondition(board.setString("Clipboard sample \(i)\n\(i % 3 == 0 ? "Shared topic" : "No match")", forType: .string))
+    history.checkForChanges()
+}
+precondition(history.items.count == 100)
+let browser = ClipboardView(history: history, palette: Palette(dark: true), direct: true)
+let filter = browser.subviews.compactMap { $0 as? NSTextField }.first!
+let viewport = browser.subviews.compactMap { $0 as? NSScrollView }.first!
+let preview = browser.bitmapImageRepForCachingDisplay(in: browser.bounds)!
+func filterClipboard(_ terms: [String], draw: Bool = false) -> Int {
+    for term in terms {
+        filter.stringValue = term
+        browser.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        if draw {
+            browser.layoutSubtreeIfNeeded()
+            browser.cacheDisplay(in: browser.bounds, to: preview)
+        }
+    }
+    return viewport.documentView!.subviews.filter {
+        $0 is NSButton && !$0.isHidden && $0.frame.intersects(viewport.contentView.bounds)
+    }.count
+}
+measure("Filter 100 clips, four common prefixes") { filterClipboard(["c", "cl", "cli", "clip"]) }
+measure("Narrow 100 clips to one") { filterClipboard(["sample", "sample 1", "sample 10", "sample 100"]) }
+measure("Filter and draw 100 clips offscreen") { filterClipboard(["s", "sh", "sha", "shar"], draw: true) }
+browser.close()
+let snippet = String(repeating: "Repeated long text\n", count: 1000)
+for i in 1...100 {
+    board.clearContents()
+    precondition(board.setString("\(i) " + snippet, forType: .string))
+    history.checkForChanges()
+}
+let snippets = ClipboardView(history: history, palette: Palette(dark: true), direct: true)
+let textField = snippets.subviews.compactMap { $0 as? NSTextField }.first!
+measure("Search 100 long clips for absent text", samples: 7) {
+    for term in ["x", "xy", "xyz"] {
+        textField.stringValue = term
+        snippets.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+    }
+    return snippets.subviews.compactMap { $0 as? NSScrollView }.filter { !$0.isHidden }.count
+}
+snippets.close()
+#endif

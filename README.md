@@ -4,7 +4,15 @@
 
 Press **⌘ Space** to launch apps and find files on macOS 14+. Press **⌘ P** on an app or folder to pin it to the home screen. Pins stay on your Mac. No search or launch history is saved.
 
-Pinned apps appear four per row. Drag an icon to rearrange the grid. Turtle saves the new order and updates the shortcuts. Hold **⌘** and type the number beside an icon to open it. For app 12, hold **⌘** while typing **1** then **2**. Release **⌘** to finish a shorter number.
+Hold **⌘** on the home screen to reveal pinned apps, four per row. When you open Turtle with **⌘ Space**, the icons stay hidden for the first 0.3 seconds. Number shortcuts work immediately. Keep **⌘** held while dragging an icon to rearrange the grid. Turtle saves the new order and updates the shortcuts. Hold **⌘** and type the number beside an icon to open it. For app 12, hold **⌘** while typing **1** then **2**. Release **⌘** to finish a shorter number.
+
+## Clipboard History
+
+Press **⌘ Shift V** from any app while Turtle is running in the menu bar, or right-click its menu bar icon and choose **Clipboard History**. This shortcut takes precedence over other apps’ paste shortcuts. Select **Enable Clipboard History** to start with your next copy. If macOS asks for clipboard access, allow it for Turtle to record new copies.
+
+Type to find copied text, links, email addresses, hex colors, images, and file names. You can also search by source app when available. Choose **All Types** or press **⌘ P** to filter. Use **↑ ↓** to preview an entry and **Return** to copy it back to the clipboard. Press **⌘ Delete** to remove an entry, **⌘ K** for actions including clear and disable, or **Esc** to go back. When opened directly, **Esc** or **⌘ Shift V** closes history.
+
+History is off by default. Turtle remembers the enable setting and keeps entries in memory only, up to 100 copies or 24 MiB of payload. Quitting or disabling clears them. The system clipboard is unchanged when you clear history. Turtle checks for changes every 0.4 seconds, so rapid copies can be missed. It skips marked confidential, temporary and automatically generated items, but unmarked secrets can still be recorded. Images are limited to 8 MiB and 40 megapixels, and text to 128 KiB. File entries keep references to the original files.
 
 ## Build and run
 
@@ -21,7 +29,9 @@ Right-click the menu bar turtle to change the theme, enable **Start at Login**, 
 
 Run `./test.sh --require-spotlight` for the functional checks. Run `./benchmark.sh` for median timings in an optimized build. To compare revisions, pass the other revision's source directory to the same benchmark script, e.g. `./benchmark.sh /path/to/older/Turtle/Sources`.
 
-The typing benchmark enters `c`, `ca`, `cal`, and `calc` in sequence. It measures synchronous panel updates both with and without drawing into a bitmap. Each benchmark runs once before sampling to warm up caches. The timings exclude Spotlight and display latency. The suite also measures reopening the pinned grid, dragging across 15 slots, scrolling 100 rows, and searching 10,000 in-memory entries with both ASCII and multilingual names. Disk tests read 1,000 temporary files under `.build`, first alone and then alongside 250 folders.
+Each benchmark warms up before sampling. The typing tests enter `c`, `ca`, `cal`, and `calc` with and without offscreen drawing. Other tests cover pinned apps, scrolling, 10,000 searchable entries, and a private pasteboard with 100 sample clips. Timings exclude Spotlight and display latency.
+
+The disk tests use temporary files under `.build` and measure both listing and navigating into a large folder. The app scan tests separate full scans from reopening Turtle with an unchanged catalog. Turtle checks the scanned directories on reopen and runs a full scan if they changed or the catalog is at least a minute old.
 
 ## Shortcuts
 
@@ -32,9 +42,11 @@ The typing benchmark enters `c`, `ca`, `cal`, and `calc` in sequence. It measure
 | ⌘ + number | Open a numbered app on the home screen |
 | ← → ↑ ↓ | Move through pinned apps, or use ↑ ↓ to select a list result |
 | Return | Open an app or folder, or reveal a file in Finder |
+| ⌘ Return | Reveal the selected app in Finder |
 | Tab | Complete the selected folder and add `/`, or switch filters |
 | Shift Tab | Cycle filters backward |
 | ⌘ P | Pin or unpin the selected app or folder |
+| ⌘ Shift V | Toggle Clipboard History globally |
 | ⌘ K | Show actions |
 | Esc | Close search |
 

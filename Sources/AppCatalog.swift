@@ -13,6 +13,22 @@ struct AppCatalog {
         self.homeFolders = homeFolders
     }
 
+    // Recheck the directories actually scanned, including a missing ~/Applications.
+    // Periodic full scans also pick up in-place changes inside existing bundles.
+    private var folders: [String: (Int, Int)] = [:]
+    private let created = DispatchTime.now()
+    private static func stamp(_ path: String) -> (Int, Int) {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return (0, 0) }
+        return (info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec)
+    }
+
+    func refreshed() -> AppCatalog {
+        if !folders.isEmpty, DispatchTime.now() < created + .seconds(60),
+           folders.allSatisfy({ Self.stamp($0.key) == $0.value }) { return self }
+        return Self.load()
+    }
+
     static func load() -> AppCatalog {
         let manager = FileManager.default
         let workspace = NSWorkspace.shared
@@ -27,9 +43,13 @@ struct AppCatalog {
             return Entry(url.deletingPathExtension().lastPathComponent, .application(url))
         }
 
+        let scanned = OSAllocatedUnfairLock(initialState: [String: (Int, Int)]())
         func children(_ folder: URL) -> [URL] {
-            (try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [],
-                                              options: [.skipsHiddenFiles])) ?? []
+            let path = folder.path, before = stamp(path)
+            scanned.withLock { $0[path] = before }
+            let keys = folder == Search.home ? Array(FileSearch.folderKeys) : []
+            return (try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: keys,
+                                                     options: [.skipsHiddenFiles])) ?? []
         }
 
         func collect(_ url: URL, depth: Int, into apps: inout [Entry]) {
@@ -50,18 +70,14 @@ struct AppCatalog {
             if !apps.isEmpty { indexed.withLock { [apps] in $0[i] = apps } }
         }
 
-        var results: [Entry] = []
-        if let fileManager = workspace.urlForApplication(toOpen: Search.home).flatMap(inspect) {
-            results.append(fileManager)
+        var results = indexed.withLock { $0 }.flatMap { $0 }
+        if let finder = workspace.urlForApplication(toOpen: Search.home).flatMap(inspect) {
+            results.insert(finder, at: 0)
         }
-        let groups = indexed.withLock { $0 }
-        for apps in groups { results.append(contentsOf: apps) }
         var seen = Set<String>()
         results.removeAll { !seen.insert($0.destination.url.path).inserted }
-
-        // Spotlight can omit top-level folders. Check only the home directory here.
-        let home = (try? manager.contentsOfDirectory(at: Search.home,
-            includingPropertiesForKeys: Array(FileSearch.folderKeys), options: [.skipsHiddenFiles])) ?? []
-        return AppCatalog(results, homeFolders: FileSearch.homeFolders(in: home))
+        var catalog = AppCatalog(results, homeFolders: FileSearch.homeFolders(in: children(Search.home)))
+        catalog.folders = scanned.withLock { $0 }
+        return catalog
     }
 }
