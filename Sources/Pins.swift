@@ -7,6 +7,7 @@ final class Pins {
     private let folderKey = "pinnedFolderPaths"
     private var appPaths: [String]
     private var folderPaths: [String]
+    private(set) var folders: [Entry]
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -14,12 +15,13 @@ final class Pins {
         defaults.removeObject(forKey: "recentAppBundleIDs")
         appPaths = defaults.stringArray(forKey: appKey) ?? []
         folderPaths = defaults.stringArray(forKey: folderKey) ?? []
+        folders = Self.folderEntries(folderPaths)
     }
 
     func contains(_ entry: Entry) -> Bool {
         switch entry.destination {
-        case .application(let url): return appPaths.contains(url.path)
-        case .folder(let url): return folderPaths.contains(url.path)
+        case .application(let url): return !appPaths.isEmpty && appPaths.contains(url.path)
+        case .folder(let url): return !folderPaths.isEmpty && folderPaths.contains(url.path)
         default: return false
         }
     }
@@ -31,6 +33,7 @@ final class Pins {
             defaults.set(appPaths, forKey: appKey)
         case .folder(let url):
             Self.toggle(url.path, in: &folderPaths)
+            folders = Self.folderEntries(folderPaths)
             defaults.set(folderPaths, forKey: folderKey)
         default: break
         }
@@ -42,10 +45,21 @@ final class Pins {
     }
 
     func applications(in catalog: AppCatalog) -> [Entry] {
-        appPaths.compactMap { path in catalog.all.first { $0.destination.url.path == path } }
+        appPaths.compactMap { catalog.applicationsByPath[$0] }
     }
 
-    var folders: [Entry] {
-        folderPaths.compactMap { FileSearch.entry(path: $0, isFolder: true, scope: .folders) }
+    // Resolve both positions by path. Unavailable apps may still occupy slots in storage.
+    func moveApplication(_ item: Entry, to target: Entry) {
+        guard case .application(let url) = item.destination,
+              case .application(let other) = target.destination,
+              let from = appPaths.firstIndex(of: url.path),
+              let to = appPaths.firstIndex(of: other.path), from != to else { return }
+        let path = appPaths.remove(at: from)
+        appPaths.insert(path, at: to)
+        defaults.set(appPaths, forKey: appKey)
+    }
+
+    private static func folderEntries(_ paths: [String]) -> [Entry] {
+        paths.compactMap { FileSearch.entry(path: $0, isFolder: true, scope: .folders) }
     }
 }

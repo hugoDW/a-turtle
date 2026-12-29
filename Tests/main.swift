@@ -68,6 +68,20 @@ for entry in fixtures { pins.toggle(entry) }
 precondition(home(Pins(defaults: defaults)).isEmpty)
 let filtered = Search.sections(query: SearchQuery("  fÍxture 1 "), scope: .apps, catalog: sampleCatalog, matches: [sample], pins: pins)
 precondition(filtered.first?.entries == [fixtures[0]])
+// Keep exact, prefix, word, substring and acronym scores in that order.
+let rankedNames = ["VS", "VS Code", "Code VS", "devs", "Visual Studio"]
+let rankingCatalog = AppCatalog(rankedNames.reversed().map { name in
+    Entry(name, .application(URL(fileURLWithPath: "/Applications/" + name + ".app")))
+})
+let rankedApps = Search.sections(query: SearchQuery("vs"), scope: .apps, catalog: rankingCatalog,
+                                 matches: [], pins: pins)
+precondition(rankedApps.first?.entries.map(\.name) == rankedNames)
+let accented = Entry("Ångström 🐢", .file(sample.destination.url))
+for term in ["angstrom", "A\u{30A}ng", "🐢"] {
+    let result = Search.sections(query: SearchQuery(term), scope: .files, catalog: sampleCatalog,
+                                 matches: [accented], pins: pins)
+    precondition(result.first?.entries == [accented])
+}
 precondition(Search.sections(query: SearchQuery("report"), scope: .all, catalog: AppCatalog(), matches: [sample], pins: pins).first?.entries == [sample])
 precondition(Scope.all.next(backward: true) == .folders)
 precondition(Scope.all.next(backward: false) == .apps)
@@ -88,6 +102,20 @@ precondition(Scope.all.next(backward: false, finder: true) == .files)
 // Folder search is isolated from pins and handles spaces, subfolders and an empty final term.
 let browse = SearchQuery("\"My Projects/")
 precondition(browse.directory == ["My Projects"] && browse.term.isEmpty)
+// Fill each section beyond its limit, with the strongest matches arriving last.
+let documents = (1...140).map { i in
+    Entry("Report \(i)", .file(URL(fileURLWithPath: root + "/My Projects/Report \(i)")))
+}
+let directories = documents.map { Entry($0.name, .folder($0.destination.url)) }
+let many = Array((directories + documents).reversed()) + [directories[0]]
+for request in [browse, SearchQuery("\"My Projects/report")] {
+    let result = Search.sections(query: request, scope: .all, catalog: sampleCatalog, matches: many, pins: pins)
+    precondition(result.map(\.entries) == [Array(directories.prefix(100)), Array(documents.prefix(100))])
+}
+let tied = documents.map { Entry("Same name", $0.destination) }
+let same = Search.sections(query: SearchQuery("\"My Projects/same"), scope: .files, catalog: sampleCatalog,
+                           matches: tied, pins: pins)
+precondition(same.first?.entries == Array(tied.prefix(100)))
 let inside = SearchQuery("“my projects/Design Files/summary”")
 precondition(inside.directory == ["my projects", "Design Files"] && inside.term == "summary")
 precondition(SearchQuery("My Projects/").directory == nil)
@@ -123,6 +151,9 @@ func checkListing() throws {
     let nested = try FolderListing.read(inside.directory!, home: base)
     let empty = try FolderListing.read(["~", "empty"], home: base)
     precondition(empty.entries.isEmpty)
+    let topLevel = try FolderListing.read(["~"], home: base)
+    precondition(Set(topLevel.entries.map(\.name)) == ["My Projects", "Empty", "Downloads"])
+    precondition(listing.entries.allSatisfy { $0.detail == (project.path as NSString).abbreviatingWithTildeInPath })
     for path in [[".."], [".hidden"], ["library"], ["test.app"], ["missing"], ["my projects", "Link"]] {
         precondition((try? FolderListing.read(path, home: base)) == nil)
     }
@@ -242,6 +273,126 @@ precondition(pins.folders.isEmpty)
 precondition(rows().isEmpty && panel.frame.height == compactHeight)
 precondition(surface.cursorX == cursorStart)
 precondition(scroll.documentView!.subviews.isEmpty && scroll.frame.height == 0)
+
+func checkGrid() throws {
+    let order = Array(fixtures.reversed())
+    for item in order { pins.toggle(item) }
+    pins.toggle(folder)
+    typeQuery("")
+    precondition(rows().compactMap(\.number) == Array(1...7))
+    precondition(rows().map { $0.entry! } == order + [folder])
+    precondition(rows()[3].frame.minY == rows()[0].frame.minY)
+    precondition(rows()[4].frame.minX == rows()[0].frame.minX)
+    precondition(rows()[4].frame.minY > rows()[0].frame.maxY)
+    precondition(rows()[7].frame.minY > rows()[6].frame.maxY && rows()[7].number == nil)
+    precondition(rows()[4].accessibilityLabel()?.contains("Command 5") == true)
+
+    let grid = scroll.documentView as! ResultList
+    func mouse(_ type: NSEvent.EventType, at i: Int) {
+        let frame = rows()[i].frame
+        let point = grid.convert(NSPoint(x: frame.midX, y: frame.midY), to: nil)
+        let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: 0,
+            windowNumber: panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        panel.sendEvent(event)
+    }
+    mouse(.leftMouseDown, at: 0)
+    mouse(.leftMouseDragged, at: 5)
+    precondition(rows()[5].isHidden && rows()[0].entry == order[1])
+    precondition(pins.applications(in: sampleCatalog) == order)
+    press(53)
+    mouse(.leftMouseUp, at: 5)
+    precondition(!rows()[5].isHidden && rows()[0].entry == order[0])
+    mouse(.leftMouseDown, at: 0)
+    mouse(.leftMouseDragged, at: 5)
+    mouse(.leftMouseUp, at: 7)
+    precondition(pins.applications(in: sampleCatalog) == order)
+    mouse(.leftMouseDown, at: 0)
+    mouse(.leftMouseDragged, at: 4)
+    mouse(.leftMouseUp, at: 5)
+    var rearranged = order
+    rearranged.insert(rearranged.removeFirst(), at: 5)
+    precondition(rows().prefix(7).map { $0.entry! } == rearranged)
+    precondition(rows().compactMap(\.number) == Array(1...7))
+    precondition(Pins(defaults: defaults).applications(in: sampleCatalog) == rearranged)
+    precondition(pins.folders == [folder])
+    var opened: [URL] = []
+    let original = launcher.openApplication
+    launcher.openApplication = { opened.append($0) }
+    defer { launcher.openApplication = original }
+    press(22, .command, characters: "6")
+    precondition(opened == [order[0].destination.url])
+    opened = []
+    typeQuery("")
+    mouse(.leftMouseDown, at: 5)
+    mouse(.leftMouseDragged, at: 0)
+    mouse(.leftMouseUp, at: 0)
+    precondition(pins.applications(in: sampleCatalog) == order)
+    mouse(.leftMouseDown, at: 2)
+    mouse(.leftMouseUp, at: 2)
+    precondition(opened == [order[2].destination.url])
+    opened = []
+    typeQuery("")
+    press(124)
+    press(125)
+    precondition(rows()[5].selected)
+    press(125)
+    precondition(rows().last!.selected)
+    press(126)
+    precondition(rows()[6].selected)
+    press(123)
+    press(35, .command, characters: "p")
+    precondition(rows()[5].entry == order[6] && rows()[5].number == 6)
+    precondition(!pins.contains(order[5]))
+
+    press(26, .command, characters: "7") // A folder cannot take an app shortcut.
+    precondition(opened.isEmpty)
+    typeQuery(order[0].name)
+    precondition(rows().first?.number == nil && rows().first?.toolTip == nil)
+    press(18, .command, characters: "1")
+    precondition(opened.isEmpty)
+    typeQuery("")
+    press(22, .command, characters: "6")
+    precondition(opened == [order[6].destination.url] && rows().isEmpty)
+    for item in order where pins.contains(item) { pins.toggle(item) }
+    pins.toggle(folder)
+
+    let many = (1...20).map { i in
+        Entry("Pin \(i)", .application(URL(fileURLWithPath: "/Applications/Pin \(i).app")))
+    }
+    for item in many { pins.toggle(item) }
+    launcher.setCatalog(AppCatalog(many))
+    typeQuery("")
+    press(18, .command, characters: "1")
+    precondition(opened.count == 1)
+    press(19, .command, characters: "2")
+    precondition(opened.count == 2 && opened.last == many[11].destination.url)
+    typeQuery("")
+    press(19, .command, characters: "2")
+    let release = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [], timestamp: 0,
+        windowNumber: panel.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+        isARepeat: false, keyCode: 55)!
+    panel.sendEvent(release)
+    precondition(opened.count == 3 && opened.last == many[1].destination.url)
+    typeQuery("")
+    press(19, .command, characters: "2")
+    press(29, .command, characters: "0")
+    precondition(opened.count == 4 && opened.last == many.last!.destination.url)
+    for item in many { pins.toggle(item) }
+    if CommandLine.arguments.contains("--previews") {
+        let apps = ["Safari", "Messages", "Mail", "Calendar", "Music", "Notes", "Maps", "Photos"].compactMap { name in
+            installed.all.first { $0.name == name }
+        }
+        for item in apps { pins.toggle(item) }
+        launcher.setCatalog(installed)
+        typeQuery("")
+        try snapshot("grid")
+        launcher.chooseTheme(.light, save: false)
+        try snapshot("grid-light")
+        for item in apps { pins.toggle(item) }
+    }
+    typeQuery("")
+}
+try checkGrid()
 launcher.setCatalog(installed)
 launcher.chooseTheme(.dark, save: false)
 precondition(!view.subviews.contains { $0 is NSButton })
@@ -249,15 +400,45 @@ precondition(input.frame.maxX > view.bounds.maxX - 30)
 precondition(launcher.settingsMenu().items.contains { $0.title.contains("Start at Login") })
 try snapshot("dark")
 press(48)
-precondition(rows().count == installed.all.count)
+// Offscreen results must remain reachable without creating a button for every app.
+precondition(rows().map { $0.entry! } == Array(installed.all.prefix(rows().count)))
+precondition(rows().count >= min(9, installed.all.count))
+precondition(scroll.documentView!.frame.height == max(scroll.bounds.height, CGFloat(installed.all.count * 38 + 34)))
 press(125)
 precondition(rows()[1].selected)
 press(126)
 precondition(rows()[0].selected)
 press(126)
-precondition(rows().last?.selected == true)
+precondition(rows().last?.selected == true && rows().last?.entry == installed.all.last)
 press(125)
-precondition(rows().first?.selected == true)
+precondition(rows().first?.selected == true && rows().first?.entry == installed.all.first)
+let large = AppCatalog((1...250).map { i in
+    Entry("Result \(i)", .application(URL(fileURLWithPath: "/Applications/Result \(i).app")))
+})
+launcher.setCatalog(large)
+typeQuery("")
+let list = scroll.documentView as! ResultList
+if !list.exposesAllRows { precondition(rows().count == 9) }
+let firstButton = rows().first!
+list.scroll(NSPoint(x: 0, y: 28 + 100 * 38))
+precondition(rows().first === firstButton)
+func visibleRows() -> [Row] { rows().filter { $0.frame.intersects(scroll.contentView.bounds) } }
+precondition(visibleRows().first?.entry == large.all[100])
+precondition(visibleRows().last?.entry == large.all[109])
+press(126)
+precondition(visibleRows().last?.entry == large.all.last && visibleRows().last?.selected == true)
+press(35, .command, characters: "p")
+precondition(pins.contains(large.all.last!) && visibleRows().last?.pinned == true)
+press(35, .command, characters: "p")
+precondition(!pins.contains(large.all.last!))
+typeQuery("Result 134")
+precondition(rows().count == 1 && rows()[0].title == "Result 134")
+precondition(rows()[0].accessibilityLabel()?.contains("Result 134") == true)
+typeQuery("")
+let accessible = list.accessibilityChildren()!.compactMap { $0 as? Row }
+precondition(accessible.map { $0.entry! } == large.all)
+launcher.setCatalog(installed)
+typeQuery("")
 launcher.chooseTheme(.light, save: false)
 press(48, .shift)
 try snapshot("light")
@@ -275,6 +456,7 @@ let checkout = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
 if FileSearch.entry(path: checkout.path, isFolder: true, scope: .all) != nil {
     let path = checkout.path.dropFirst(root.count + 1)
     typeQuery("\"~/\(path)/Tests/")
+    typeQuery("\"~/\(path)/")
     typeQuery("\"~/\(path)/Sour")
     let deadline = Date().addingTimeInterval(5)
     while rows().isEmpty && Date() < deadline {

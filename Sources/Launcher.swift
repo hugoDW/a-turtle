@@ -9,7 +9,11 @@ final class Panel: NSPanel {
     override var canBecomeKey: Bool { true }
     var intercept: ((NSEvent) -> Bool)?
     override func sendEvent(_ event: NSEvent) {
-        if event.type == .keyDown, intercept?(event) == true { return }
+        switch event.type {
+        case .keyDown, .flagsChanged, .leftMouseDown, .leftMouseDragged, .leftMouseUp:
+            if intercept?(event) == true { return }
+        default: break
+        }
         super.sendEvent(event)
     }
 }
@@ -19,14 +23,23 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let input = NSTextField(frame: NSRect(x: 52, y: 20, width: 675, height: 28))
     let panel: Panel
     private let scroll = NSScrollView(frame: NSRect(x: 8, y: 60, width: 734, height: 368))
-    private let list = Canvas()
+    private let list = ResultList()
     private let fade = Fade(frame: NSRect(x: 8, y: 422, width: 734, height: 6))
     private var query = SearchQuery("")
     private var normalScope = Scope.all
     private var finderScope = Scope.all
     private var scope: Scope { query.finder ? finderScope : normalScope }
     private var theme = Theme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .dark
-    private var rows: [Row] = []
+    private var rows: [(entry: Entry, frame: NSRect)] = []
+    private let columns = 4
+    private let gridGap: CGFloat = 6
+    private var gridCount = 0
+    private var pinPress: (source: Int, start: NSPoint, origin: NSPoint, image: NSImageView)?
+    private var pinPreview: (entries: [Entry], gap: Int)?
+    private var pendingNumber = 0
+    private var buttons: [Row] = []
+    private var displayed = 0..<0
+    private var layingOut = false
     private var index = 0
     private var current: Entry? { rows.indices.contains(index) ? rows[index].entry : nil }
     private var catalog = AppCatalog()
@@ -40,6 +53,11 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     var shortcut = ""
     var onShortcutChange: ((Int) -> Void)?
     var shortcutOptions: [String] = []
+    var openApplication: (URL) -> Void = { url in
+        NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, error in
+            if let error { DispatchQueue.main.async { NSApp.presentError(error) } }
+        }
+    }
 
     init(pins: Pins = Pins()) {
         self.pins = pins
@@ -74,11 +92,16 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         scroll.hasVerticalScroller = false
         scroll.automaticallyAdjustsContentInsets = false
         scroll.documentView = list
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrolled),
+            name: NSView.boundsDidChangeNotification, object: scroll.contentView)
+        list.showAll = { [weak self] in self?.updateButtons() }
         [input, scroll, fade].forEach { surface.addSubview($0) }
         configureTheme()
     }
 
     func setCatalog(_ results: AppCatalog) {
+        guard results.all != catalog.all || results.homeFolders != catalog.homeFolders else { return }
         let hadApps = !catalog.all.isEmpty
         catalog = results
         if panel.isVisible { render(preserving: hadApps) }
@@ -125,8 +148,15 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         query = SearchQuery("")
         normalScope = .all
         finderScope = .all
-        list.subviews = []
         rows = []
+        gridCount = 0
+        endPinDrag()
+        pendingNumber = 0
+        displayed = 0..<0
+        buttons = []
+        list.subviews = []
+        list.exposesAllRows = false
+        Row.images.removeAllObjects()
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -186,11 +216,15 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private func refresh() {
         updateCursor()
         let next = SearchQuery(input.stringValue)
+        // A pending directory read is independent of the term and filter. Its completion
+        // uses the latest query, even if several keystrokes arrive before the first result.
+        let reading = next.directory != nil && next.directory == query.directory && folder == nil && busy
         if next.directory != query.directory { folder = nil }
         query = next
         if !query.finder { finderScope = .all }
         let target = query.finder ? "Finder" : "Turtle"
         input.setAccessibilityLabel("Search " + target + ", " + scope.rawValue)
+        if reading { return }
         search.cancel()
         files = []
         busy = query.shouldSearchFiles(in: scope)
@@ -233,8 +267,11 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         search.find(query.term, scope: scope, in: folder.url) { [weak self] hits, _ in
             guard let self else { return }
             // Direct children are already present, including items Spotlight hasn't indexed.
-            self.files += hits.filter { $0.destination.url.deletingLastPathComponent().path != folder.url.path }
+            let path = folder.url.path
+            let nested = hits.filter { $0.destination.url.deletingLastPathComponent().path != path }
             self.busy = false
+            if nested.isEmpty && !self.rows.isEmpty { return }
+            self.files += nested
             self.render(preserving: true)
         }
     }
@@ -244,11 +281,28 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         let offset = preserving ? scroll.contentView.bounds.origin.y : 0
         let groups = Search.sections(query: query, scope: scope, catalog: catalog, matches: files,
                                      pins: pins)
-        rows = []
-        list.subviews = []
+        layingOut = true
+        rows.removeAll(keepingCapacity: true)
+        gridCount = 0
+        endPinDrag()
+        for view in list.subviews where !(view is Row) { view.removeFromSuperview() }
         var y: CGFloat = 0
         let w = scroll.bounds.width
+        let home = query.text.isEmpty && scope == .all
         for group in groups {
+            if home, let first = group.entries.first, case .application = first.destination {
+                gridCount = group.entries.count
+                let gap = gridGap, height: CGFloat = 70
+                let width = floor((w - CGFloat(columns + 1) * gap) / CGFloat(columns))
+                let inset = (w - CGFloat(columns) * (width + gap) + gap) / 2
+                for (i, entry) in group.entries.enumerated() {
+                    let x = inset + CGFloat(i % columns) * (width + gap)
+                    let top = CGFloat(i / columns) * (height + gap)
+                    rows.append((entry, NSRect(x: x, y: top, width: width, height: height)))
+                    y = top + height
+                }
+                continue
+            }
             let height: CGFloat = rows.isEmpty ? 28 : 32
             let header = Header(frame: NSRect(x: 0, y: y, width: w, height: height))
             header.text = group.title
@@ -259,28 +313,10 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             list.addSubview(header)
             y += height
             for entry in group.entries {
-                let position = rows.count
-                let row = Row(entry.name) { [weak self] in
-                    self?.select(position)
-                    self?.performDefault()
-                }
-                row.entry = entry
-                row.frame = NSRect(x: 0, y: y, width: w, height: 38)
-                row.palette = surface.palette
-                row.showCategory = group.title != "Files"
-                row.pinned = pins.contains(entry)
-                let label = [entry.name, entry.detail, entry.destination.category].joined(separator: " ")
-                row.setAccessibilityLabel(row.pinned ? label + ", pinned" : label)
-                row.onContextMenu = { [weak self] event in
-                    self?.select(position)
-                    self?.showActions(event)
-                }
-                list.addSubview(row)
-                rows.append(row)
+                rows.append((entry, NSRect(x: 0, y: y, width: w, height: 38)))
                 y += 38
             }
         }
-        let home = query.text.isEmpty && scope == .all
         let searchOnly = home && !query.finder && rows.isEmpty
         // Grow down from the search field so typing never moves the caret on screen.
         let height: CGFloat = searchOnly ? 0 : (home ? min(368, max(44, y + 6)) : 368)
@@ -313,23 +349,126 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         }
         list.frame = NSRect(x: 0, y: 0, width: w, height: max(scroll.bounds.height, y + 6))
         list.scroll(NSPoint(x: 0, y: min(offset, list.bounds.height - scroll.bounds.height)))
-        let previous = rows.firstIndex { $0.entry == old }
+        let previous = old.flatMap { entry in rows.firstIndex { $0.entry == entry } }
         let fallback = preserving ? max(0, min(index, rows.count - 1)) : 0
         select(previous ?? fallback, reveal: previous == nil)
+        layingOut = false
+        updateButtons()
+    }
+
+    @objc private func scrolled() {
+        if !layingOut { updateButtons(scrolling: true) }
+    }
+
+    private func endPinDrag() {
+        pinPress?.image.removeFromSuperview()
+        pinPress = nil
+        pinPreview = nil
+    }
+
+    // Track on the panel so the gesture survives scrolling and button reuse.
+    private func trackPin(_ event: NSEvent) -> Bool {
+        guard gridCount > 0 else { return false }
+        let point = surface.convert(event.locationInWindow, from: nil)
+        if event.type == .leftMouseDown {
+            guard !event.modifierFlags.contains(.control), scroll.frame.contains(point) else { return false }
+            let location = list.convert(point, from: surface)
+            guard let row = buttons.first(where: { $0.number != nil && $0.frame.contains(location) }) else { return false }
+            pendingNumber = 0
+            let image = row.dragImage(in: surface)
+            pinPress = (row.tag, point, image.frame.origin, image)
+            return true
+        }
+        guard let press = pinPress else { return false }
+        let dx = point.x - press.start.x, dy = point.y - press.start.y
+        let drop = event.type == .leftMouseUp
+        if press.image.superview == nil && hypot(dx, dy) < 4 {
+            if drop {
+                endPinDrag()
+                select(press.source)
+                performDefault()
+            }
+            return true
+        }
+        if !drop {
+            if press.image.superview == nil { surface.addSubview(press.image) }
+            press.image.setFrameOrigin(NSPoint(x: press.origin.x + dx, y: press.origin.y + dy))
+            list.autoscroll(with: event)
+        }
+        let location = list.convert(point, from: surface)
+        guard scroll.frame.contains(point), location.y >= 0, location.y <= rows[gridCount - 1].frame.maxY else {
+            if drop { endPinDrag() } else { pinPreview = nil }
+            updateButtons()
+            return true
+        }
+        // Positions stay fixed while the preview moves. Only a drop updates the store.
+        let first = rows[0].frame
+        let column = max(0, min(columns - 1, Int((location.x - first.minX + gridGap / 2) / (first.width + gridGap))))
+        let line = Int((location.y + gridGap / 2) / (first.height + gridGap))
+        let target = min(gridCount - 1, line * columns + column)
+        if drop {
+            pins.moveApplication(rows[press.source].entry, to: rows[target].entry)
+            select(press.source, reveal: false)
+            render(preserving: true)
+        } else if pinPreview?.gap != target {
+            var entries = rows.prefix(gridCount).map(\.entry)
+            let pin = entries.remove(at: press.source)
+            entries.insert(pin, at: target)
+            pinPreview = (entries, target)
+            updateButtons()
+        }
+        return true
+    }
+
+    // Keep the full geometry for keyboard navigation, but only bind buttons in the viewport.
+    private func updateButtons(scrolling: Bool = false) {
+        let bounds = scroll.contentView.bounds
+        let range: Range<Int>
+        if list.exposesAllRows {
+            range = rows.indices
+        } else {
+            let first = rows.firstIndex { $0.frame.maxY > bounds.minY } ?? rows.count
+            let end = rows[first...].firstIndex { $0.frame.minY >= bounds.maxY } ?? rows.count
+            range = first..<end
+        }
+        if scrolling && range == displayed { return }
+        displayed = range
+        while buttons.count > range.count { buttons.removeLast().removeFromSuperview() }
+        for (slot, position) in range.enumerated() {
+            if slot == buttons.count {
+                let row = Row { [weak self] position in
+                    self?.select(position)
+                    self?.performDefault()
+                }
+                row.onContextMenu = { [weak self] position, event in
+                    self?.select(position)
+                    self?.showActions(event)
+                }
+                buttons.append(row)
+                list.addSubview(row)
+            }
+            let row = buttons[slot]
+            let item = rows[position]
+            row.tag = position
+            row.frame = item.frame
+            row.isHidden = pinPreview?.gap == position
+            let entry = position < gridCount ? pinPreview?.entries[position] ?? item.entry : item.entry
+            row.configure(entry, palette: surface.palette, pinned: pins.contains(entry),
+                          selected: position == index, number: position < gridCount ? position + 1 : nil)
+        }
     }
 
     private func select(_ position: Int, reveal: Bool = true) {
-        if rows.indices.contains(index) { rows[index].selected = false }
+        pendingNumber = 0
         index = position
-        if rows.indices.contains(index) {
-            let row = rows[index]
-            row.selected = true
-            if reveal {
-                var target = row.frame
-                if index == 0 { target.origin.y = 0; target.size.height += row.frame.minY }
-                target.size.height += 6
-                list.scrollToVisible(target)
-            }
+        if reveal, rows.indices.contains(index) {
+            var target = rows[index].frame
+            if index == 0 { target.origin.y = 0; target.size.height += rows[index].frame.minY }
+            target.size.height += 6
+            list.scrollToVisible(target)
+        }
+        if !layingOut {
+            for row in buttons where row.selected != (row.tag == index) { row.selected = row.tag == index }
         }
     }
 
@@ -350,8 +489,34 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     private func handle(_ event: NSEvent) -> Bool {
-        if (input.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
+        if event.type != .keyDown && event.type != .flagsChanged { return trackPin(event) }
+        if pinPress != nil && event.type == .keyDown {
+            if event.keyCode == 53 {
+                endPinDrag()
+                updateButtons()
+            }
+            return true
+        }
         let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        if event.type == .flagsChanged {
+            if pendingNumber > 0 && flags.isEmpty { performDefault() }
+            if flags != .command { pendingNumber = 0 }
+            return false
+        }
+        if (input.currentEditor() as? NSTextView)?.hasMarkedText() == true { return false }
+        if gridCount > 0, flags == .command, let key = event.charactersIgnoringModifiers,
+           key.count == 1, let digit = Int(key) {
+            guard !event.isARepeat else { return true }
+            let number = pendingNumber * 10 + digit
+            pendingNumber = 0
+            guard (1...gridCount).contains(number) else { return true }
+            select(number - 1)
+            // Wait for another digit only when this number is also a prefix, e.g. 1 and 12.
+            if number <= gridCount / 10 { pendingNumber = number }
+            else { performDefault() }
+            return true
+        }
+        pendingNumber = 0
         if flags == .command {
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "k": showActions()
@@ -393,11 +558,31 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         switch event.keyCode {
         case 53: hide()
         case 36, 76: performDefault()
+        case 123, 124:
+            guard index < gridCount else { return false }
+            select((index + (event.keyCode == 124 ? 1 : -1) + gridCount) % gridCount)
         case 125, 126:
-            if !rows.isEmpty { select((index + (event.keyCode == 125 ? 1 : -1) + rows.count) % rows.count) }
+            moveVertically(down: event.keyCode == 125)
         default: return false
         }
         return true
+    }
+
+    private func moveVertically(down: Bool) {
+        guard !rows.isEmpty else { return }
+        if index >= gridCount {
+            select((index + (down ? 1 : -1) + rows.count) % rows.count)
+            return
+        }
+        let column = index % columns
+        let lastRow = (gridCount - 1) / columns
+        let nextRow = index / columns + (down ? 1 : -1)
+        if rows.count > gridCount && (nextRow < 0 || nextRow > lastRow) {
+            select(down ? gridCount : rows.count - 1)
+        } else {
+            let row = (nextRow + lastRow + 1) % (lastRow + 1)
+            select(min(row * columns + column, gridCount - 1))
+        }
     }
 
     private func performDefault() {
@@ -405,9 +590,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         switch entry.destination {
         case .application(let url):
             hide()
-            NSWorkspace.shared.openApplication(at: url, configuration: .init()) { _, error in
-                if let error { DispatchQueue.main.async { NSApp.presentError(error) } }
-            }
+            openApplication(url)
         case .folder(let url):
             guard FileSearch.isPlainFolder(url) else { reveal(); return }
             hide()

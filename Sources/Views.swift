@@ -69,6 +69,20 @@ final class Surface: Canvas {
     }
 }
 
+final class ResultList: Canvas {
+    var exposesAllRows = false
+    var showAll: (() -> Void)?
+
+    // Assistive clients need to navigate and activate offscreen results too.
+    override func accessibilityChildren() -> [Any]? {
+        if !exposesAllRows {
+            exposesAllRows = true
+            showAll?()
+        }
+        return subviews.sorted { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
+    }
+}
+
 final class Header: Canvas {
     var text = ""
     override func draw(_ dirtyRect: NSRect) {
@@ -87,14 +101,12 @@ final class EmptyState: Canvas {
 class Control: NSButton {
     var palette = Palette(dark: true) { didSet { needsDisplay = true } }
     var hover = false { didSet { needsDisplay = true } }
-    var onClick: (() -> Void)?
+    private var onClick: ((Int) -> Void)?
     private var tracking: NSTrackingArea?
 
-    convenience init(_ title: String, _ handler: @escaping () -> Void) {
+    convenience init(_ handler: @escaping (Int) -> Void) {
         self.init(frame: .zero)
         isBordered = false
-        self.title = title
-        setAccessibilityLabel(title)
         focusRingType = .none
         target = self
         action = #selector(fire)
@@ -103,7 +115,7 @@ class Control: NSButton {
 
     override var acceptsFirstResponder: Bool { false }
     override var isFlipped: Bool { true }
-    @objc private func fire() { onClick?() }
+    @objc private func fire() { onClick?(tag) }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
@@ -117,48 +129,117 @@ class Control: NSButton {
 }
 
 final class Row: Control {
-    var entry: Entry!
+    private(set) var entry: Entry!
     var selected = false {
         didSet {
             needsDisplay = true
             setAccessibilitySelected(selected)
         }
     }
-    var showCategory = true
-    var pinned = false
-    var onContextMenu: ((NSEvent) -> Void)?
-    private var cachedIcon: NSImage?
+    private var showCategory = true
+    private(set) var pinned = false
+    private(set) var number: Int?
+    var onContextMenu: ((Int, NSEvent) -> Void)?
+    // Cache the small rendered icons and repeated category labels at the display scale.
+    static let images: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.countLimit = 96
+        return cache
+    }()
 
-    override func rightMouseDown(with event: NSEvent) { onContextMenu?(event) }
-
-    private func icon(in frame: NSRect) {
-        if cachedIcon == nil {
-            switch entry.destination {
-            case .application(let url):
-                cachedIcon = NSWorkspace.shared.icon(forFile: url.path)
-            case .folder:
-                cachedIcon = NSWorkspace.shared.icon(for: .folder)
-            case .file(let url):
-                let kind = UTType(filenameExtension: url.pathExtension) ?? .data
-                cachedIcon = NSWorkspace.shared.icon(for: kind)
+    func configure(_ item: Entry, palette: Palette, pinned: Bool, selected: Bool, number: Int?) {
+        if entry != item || self.pinned != pinned || self.number != number {
+            entry = item
+            title = item.name
+            self.pinned = pinned
+            self.number = number
+            if case .file = item.destination { showCategory = false } else { showCategory = true }
+            if let number {
+                toolTip = item.name + "  ⌘\(number)"
+                setAccessibilityLabel("\(item.name), pinned application, Command \(number)")
+            } else {
+                toolTip = nil
+                let label = [item.name, item.detail, item.destination.category].joined(separator: " ")
+                setAccessibilityLabel(pinned ? label + ", pinned" : label)
             }
+            needsDisplay = true
         }
-        cachedIcon?.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1,
-                         respectFlipped: true, hints: [.interpolation: NSImageInterpolation.high.rawValue])
+        if self.palette.dark != palette.dark { self.palette = palette }
+        if self.selected != selected { self.selected = selected }
+    }
+
+    override func rightMouseDown(with event: NSEvent) { onContextMenu?(tag, event) }
+
+    private func cachedImage(_ key: String, size: @autoclosure () -> NSSize,
+                             draw: @escaping (NSRect) -> Void) -> NSImage {
+        if let image = Self.images.object(forKey: key as NSString) { return image }
+        let image = NSImage(size: size(), flipped: true) { rect in
+            draw(rect)
+            return true
+        }
+        image.cacheMode = .always
+        Self.images.setObject(image, forKey: key as NSString)
+        return image
+    }
+
+    private func icon(size: CGFloat) -> NSImage {
+        let key: String
+        let destination = entry.destination
+        switch destination {
+        case .application(let url): key = "\(size):" + url.path
+        case .folder: key = "folder"
+        case .file(let url): key = "file:" + url.pathExtension
+        }
+        return cachedImage(key, size: NSSize(width: size, height: size)) { rect in
+            let image: NSImage
+            switch destination {
+            case .application(let url): image = NSWorkspace.shared.icon(forFile: url.path)
+            case .folder: image = NSWorkspace.shared.icon(for: .folder)
+            case .file(let url): image = NSWorkspace.shared.icon(for: UTType(filenameExtension: url.pathExtension) ?? .data)
+            }
+            image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
+                       hints: [.interpolation: NSImageInterpolation.high.rawValue])
+        }
+    }
+
+    private var pinFrame: NSRect {
+        NSRect(x: bounds.midX - 34, y: bounds.midY - 28, width: 56, height: 56)
+    }
+
+    func dragImage(in view: NSView) -> NSImageView {
+        let image = NSImageView(frame: convert(pinFrame, to: view))
+        image.image = icon(size: pinFrame.width)
+        image.alphaValue = 0.9
+        return image
+    }
+
+    private func drawPin(_ number: Int) {
+        icon(size: pinFrame.width).draw(in: pinFrame, from: .zero, operation: .sourceOver, fraction: 1,
+                                       respectFlipped: true, hints: nil)
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        label(String(number), pinFrame.maxX + 3, pinFrame.maxY - 11, font, palette.muted)
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if let number { drawPin(number); return }
         if selected || isHighlighted || hover {
             rounded(bounds, 10, selected || isHighlighted ? palette.selection : palette.primary.withAlphaComponent(0.055))
         }
         let y = bounds.midY
-        icon(in: NSRect(x: 6, y: y - 13, width: 26, height: 26))
+        icon(size: 26).draw(in: NSRect(x: 6, y: y - 13, width: 26, height: 26), from: .zero,
+                    operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         let font = type(14)
         var right = bounds.maxX - 9
         if showCategory {
             let category = entry.destination.category
-            right -= width(category, font)
-            label(category, right, y, font, palette.secondary)
+            let key = category + (palette.dark ? ".dark" : ".light")
+            let image = cachedImage(key, size: NSSize(width: width(category, font) + 1, height: bounds.height)) {
+                [palette] rect in
+                label(category, 0, rect.midY, font, palette.secondary)
+            }
+            right -= image.size.width - 1
+            image.draw(in: NSRect(origin: NSPoint(x: right, y: 0), size: image.size), from: .zero,
+                       operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             right -= 16
         }
         if pinned {
