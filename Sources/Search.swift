@@ -74,16 +74,31 @@ struct Entry: Equatable {
     let normalizedName: String
     fileprivate let isASCII: Bool
     fileprivate let nameLength: Int
-    fileprivate let folderPath: String?
+    fileprivate let nameMask: UInt64
+    fileprivate let folderKey: FolderKey?
+
+    // Hash Unicode paths once on the background scan. Equality still checks the full path.
+    fileprivate struct FolderKey: Hashable {
+        let path: String
+        let pathHash: Int
+
+        init(_ url: URL) {
+            path = url.path
+            pathHash = path.hashValue
+        }
+
+        func hash(into hasher: inout Hasher) { hasher.combine(pathHash) }
+    }
 
     init(_ name: String, _ destination: Destination, detail: String = "") {
         self.name = name
         self.destination = destination
         self.detail = detail
         normalizedName = Search.normalized(name)
-        if case .folder(let url) = destination { folderPath = url.path }
-        else { folderPath = nil }
+        if case .folder(let url) = destination { folderKey = FolderKey(url) }
+        else { folderKey = nil }
         isASCII = normalizedName.utf8.allSatisfy { $0 < 128 }
+        nameMask = Search.characterMask(normalizedName, ascii: isASCII)
         nameLength = name.count
     }
 
@@ -113,6 +128,14 @@ enum Search {
             .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
     }
 
+    // Every match (including initials) needs all the query's scalars. Canonical
+    // decomposition keeps equivalent spellings together. Shared bits only cause
+    // extra scoring, never a match on their own.
+    fileprivate static func characterMask(_ value: String, ascii: Bool) -> UInt64 {
+        if ascii { return value.utf8.reduce(0) { $0 | (1 &<< $1) } }
+        return value.decomposedStringWithCanonicalMapping.unicodeScalars.reduce(0) { $0 | (1 &<< $1.value) }
+    }
+
     private static func isWordByte(_ byte: UInt8) -> Bool {
         (UInt8(ascii: "a")...UInt8(ascii: "z")).contains(byte) ||
         (UInt8(ascii: "A")...UInt8(ascii: "Z")).contains(byte) ||
@@ -123,7 +146,8 @@ enum Search {
     // and terms use Character boundaries, including combined graphemes.
     private static func score(_ entry: Entry, _ term: String, bytes: [UInt8], singleWord: Bool) -> Int? {
         var name = entry.normalizedName
-        if entry.isASCII, let first = bytes.first {
+        if entry.isASCII {
+            guard let first = bytes.first else { return nil }
             return name.withUTF8 { text in
                 var wordStart = true
                 var substring = false
@@ -160,7 +184,9 @@ enum Search {
         let term = normalized(query.term)
         if query.finder && query.text.isEmpty { return [] }
         let browsing = query.directory != nil
-        let bytes = term.utf8.allSatisfy({ $0 < 128 }) ? Array(term.utf8) : []
+        let ascii = term.utf8.allSatisfy { $0 < 128 }
+        let bytes = ascii ? Array(term.utf8) : []
+        let mask = characterMask(term, ascii: ascii)
         let singleWord = bytes.allSatisfy(isWordByte)
         var output: [Section] = []
         func section(_ title: String, _ items: [Entry]) {
@@ -188,6 +214,7 @@ enum Search {
             let limit = 100
             var best = [Match]()
             for i in items.indices where include(items[i]) {
+                guard items[i].nameMask & mask == mask else { continue }
                 guard let rank = term.isEmpty ? 0 : score(items[i], term, bytes: bytes, singleWord: singleWord) else { continue }
                 let candidate: Match = (i, rank, term.isEmpty ? 0 : items[i].nameLength)
                 if !browsing {
@@ -224,10 +251,10 @@ enum Search {
                 // Scoped results must never include unrelated pins or home folders.
                 let local = !browsing && query.shouldSearchFiles(in: scope) ? catalog.homeFolders : []
                 let pinned = browsing ? [] : pins.folders
-                var paths = Set<String>()
+                var paths = Set<Entry.FolderKey>()
                 let candidates = browsing ? matches : pinned + local + matches
                 section("Folders", ranked(candidates) {
-                    guard let path = $0.folderPath else { return false }
+                    guard let path = $0.folderKey else { return false }
                     return paths.insert(path).inserted
                 })
             }
@@ -302,7 +329,9 @@ final class FileSearch: NSObject {
         self.completion = completion
         let task = DispatchWorkItem { [weak self] in self?.start(text, exact: exact) }
         pending = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: task)
+        // Resolving a completed folder component is independent of subsequent typing.
+        if exact { DispatchQueue.main.async(execute: task) }
+        else { DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: task) }
     }
 
     private func start(_ text: String, exact: Bool) {
@@ -346,12 +375,24 @@ final class FileSearch: NSObject {
         let prefix = home.path + "/"
         guard path.hasPrefix(prefix), scope != .apps,
               !(isFolder && scope == .files), !(!isFolder && scope == .folders) else { return nil }
-        let pieces = path.dropFirst(prefix.count).split(separator: "/")
-        guard let last = pieces.last, pieces.first != "Library",
-              !pieces.contains(where: { $0.hasPrefix(".") || $0.lowercased().hasSuffix(".app") }) else { return nil }
+        // Filesystem separators and leading dots are individual bytes, even next to combining marks.
+        let relative = path.dropFirst(prefix.count).utf8
+        let parts = relative.split(separator: UInt8(ascii: "/"))
+        guard let name = parts.last, let first = parts.first, !first.elementsEqual("Library".utf8),
+              !parts.contains(where: { $0.first == UInt8(ascii: ".") || isApp($0) }) else { return nil }
         let url = URL(fileURLWithPath: path, isDirectory: isFolder)
-        let parent = (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
-        return Entry(String(last), isFolder ? .folder(url) : .file(url), detail: parent)
+        let parent: String
+        if home == Search.home {
+            parent = parts.count == 1 ? "~" : "~/" + String(decoding: relative[..<name.startIndex].dropLast(), as: UTF8.self)
+        } else {
+            parent = (url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath
+        }
+        return Entry(String(decoding: name, as: UTF8.self), isFolder ? .folder(url) : .file(url), detail: parent)
+    }
+
+    private static func isApp(_ name: Substring.UTF8View) -> Bool {
+        guard name.last == UInt8(ascii: "p") || name.last == UInt8(ascii: "P") else { return false }
+        return String(decoding: name.suffix(4), as: UTF8.self).lowercased() == ".app"
     }
 
     @objc private func finished(_ note: Notification) {
@@ -359,10 +400,12 @@ final class FileSearch: NSObject {
         query.disableUpdates()
         var entries: [Entry] = []
         let prefix = root.path + "/"
+        // Skip excluded Library hits before requesting additional Spotlight metadata.
+        let library = Search.home.path + "/Library/"
         for i in 0..<min(query.resultCount, 2000) {
             guard let metadata = query.result(at: i) as? NSMetadataItem,
                   let path = metadata.value(forAttribute: NSMetadataItemPathKey) as? String,
-                  path.hasPrefix(prefix),
+                  path.hasPrefix(prefix), !path.hasPrefix(library),
                   let type = metadata.value(forAttribute: NSMetadataItemContentTypeKey) as? String,
                   let item = Self.entry(path: path, isFolder: type == "public.folder", scope: scope) else { continue }
             entries.append(item)

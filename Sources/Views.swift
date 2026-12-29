@@ -53,18 +53,39 @@ class Canvas: NSView {
 
 final class Surface: Canvas {
     var cursorX: CGFloat? {
-        didSet { if oldValue != cursorX { needsDisplay = true } }
+        didSet {
+            if oldValue != cursorX {
+                invalidateCursor(oldValue)
+                invalidateCursor(cursorX)
+            }
+        }
     }
     var cursorOverText = false {
-        didSet { if oldValue != cursorOverText { needsDisplay = true } }
+        didSet { if oldValue != cursorOverText { invalidateCursor(cursorX) } }
+    }
+
+    private func cursorRect(_ x: CGFloat) -> NSRect {
+        NSRect(x: x, y: 23, width: 10, height: 18)
+    }
+
+    private func invalidateCursor(_ x: CGFloat?) {
+        if let x { setNeedsDisplay(cursorRect(x)) }
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        rounded(bounds.insetBy(dx: 0.5, dy: 0.5), 26, palette.background, stroke: palette.border)
-        Pixel.draw(center: .init(x: 28, y: 32), scale: 2, color: palette.muted)
-        if let cursorX {
+        // Caret movements only touch the flat interior of the panel.
+        if bounds.insetBy(dx: 27, dy: 2).contains(dirtyRect) {
+            palette.background.setFill()
+            dirtyRect.fill()
+        } else {
+            rounded(bounds.insetBy(dx: 0.5, dy: 0.5), 26, palette.background, stroke: palette.border)
+        }
+        if dirtyRect.intersects(NSRect(x: 14, y: 24, width: 28, height: 16)) {
+            Pixel.draw(center: .init(x: 28, y: 32), scale: 2, color: palette.muted)
+        }
+        if let cursorX, dirtyRect.intersects(cursorRect(cursorX)) {
             palette.muted.withAlphaComponent(cursorOverText ? 0.65 : 1).setFill()
-            NSRect(x: cursorX, y: 23, width: 10, height: 18).fill()
+            cursorRect(cursorX).fill()
         }
     }
 }
@@ -100,9 +121,7 @@ final class EmptyState: Canvas {
 
 class Control: NSButton {
     var palette = Palette(dark: true) { didSet { needsDisplay = true } }
-    var hover = false { didSet { needsDisplay = true } }
     private var onClick: ((Int) -> Void)?
-    private var tracking: NSTrackingArea?
 
     convenience init(_ handler: @escaping (Int) -> Void) {
         self.init(frame: .zero)
@@ -111,28 +130,24 @@ class Control: NSButton {
         target = self
         action = #selector(fire)
         onClick = handler
+        // AppKit maintains an inVisibleRect area as the reused button moves or resizes.
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect],
+                                       owner: self, userInfo: nil))
     }
 
     override var acceptsFirstResponder: Bool { false }
     override var isFlipped: Bool { true }
     @objc private func fire() { onClick?(tag) }
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: bounds, options: [.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect],
-                                  owner: self, userInfo: nil)
-        addTrackingArea(area)
-        tracking = area
-    }
-    override func mouseEntered(with event: NSEvent) { hover = true }
-    override func mouseExited(with event: NSEvent) { hover = false }
 }
 
 final class Row: Control {
     private(set) var entry: Entry!
+    var hover = false {
+        didSet { if number == nil && oldValue != hover { needsDisplay = true } }
+    }
     var selected = false {
         didSet {
-            needsDisplay = true
+            if number == nil { needsDisplay = true }
             setAccessibilitySelected(selected)
         }
     }
@@ -168,6 +183,8 @@ final class Row: Control {
         if self.selected != selected { self.selected = selected }
     }
 
+    override func mouseEntered(with event: NSEvent) { hover = true }
+    override func mouseExited(with event: NSEvent) { hover = false }
     override func rightMouseDown(with event: NSEvent) { onContextMenu?(tag, event) }
 
     private func cachedImage(_ key: String, size: @autoclosure () -> NSSize,
@@ -183,20 +200,24 @@ final class Row: Control {
     }
 
     private func icon(size: CGFloat) -> NSImage {
+        // Keep only an app path or a file extension in the shared icon cache.
         let key: String
-        let destination = entry.destination
-        switch destination {
-        case .application(let url): key = "\(size):" + url.path
-        case .folder: key = "folder"
-        case .file(let url): key = "file:" + url.pathExtension
+        let load: () -> NSImage
+        switch entry.destination {
+        case .application(let url):
+            let path = url.path
+            key = "\(size):" + path
+            load = { NSWorkspace.shared.icon(forFile: path) }
+        case .folder:
+            key = "folder"
+            load = { NSWorkspace.shared.icon(for: .folder) }
+        case .file(let url):
+            let ext = url.pathExtension
+            key = "file:" + ext
+            load = { NSWorkspace.shared.icon(for: UTType(filenameExtension: ext) ?? .data) }
         }
         return cachedImage(key, size: NSSize(width: size, height: size)) { rect in
-            let image: NSImage
-            switch destination {
-            case .application(let url): image = NSWorkspace.shared.icon(forFile: url.path)
-            case .folder: image = NSWorkspace.shared.icon(for: .folder)
-            case .file(let url): image = NSWorkspace.shared.icon(for: UTType(filenameExtension: url.pathExtension) ?? .data)
-            }
+            let image = load()
             image.draw(in: rect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true,
                        hints: [.interpolation: NSImageInterpolation.high.rawValue])
         }

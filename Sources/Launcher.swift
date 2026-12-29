@@ -35,9 +35,9 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private let gridGap: CGFloat = 6
     private var gridCount = 0
     private var pinPress: (source: Int, start: NSPoint, origin: NSPoint, image: NSImageView)?
-    private var pinPreview: (entries: [Entry], gap: Int)?
+    private var previewGap: Int?
     private var pendingNumber = 0
-    private var buttons: [Row] = []
+    private var buttons: [Int: Row] = [:]
     private var displayed = 0..<0
     private var layingOut = false
     private var index = 0
@@ -101,10 +101,16 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     }
 
     func setCatalog(_ results: AppCatalog) {
-        guard results.all != catalog.all || results.homeFolders != catalog.homeFolders else { return }
-        let hadApps = !catalog.all.isEmpty
+        let previous = catalog
+        let appsChanged = previous.all != results.all
+        guard appsChanged || previous.homeFolders != results.homeFolders else { return }
         catalog = results
-        if panel.isVisible { render(preserving: hadApps) }
+        if appsChanged { Row.images.removeAllObjects() }
+        guard panel.isVisible, query.directory == nil, scope != .files else { return }
+        // A background rescan must not interrupt a drag or a pending multi-digit shortcut.
+        if query.text.isEmpty && scope == .all,
+           pins.applications(in: previous) == pins.applications(in: results) { return }
+        render(preserving: !previous.all.isEmpty)
     }
 
     func toggle() {
@@ -153,10 +159,9 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         endPinDrag()
         pendingNumber = 0
         displayed = 0..<0
-        buttons = []
+        buttons = [:]
         list.subviews = []
         list.exposesAllRows = false
-        Row.images.removeAllObjects()
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -363,7 +368,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private func endPinDrag() {
         pinPress?.image.removeFromSuperview()
         pinPress = nil
-        pinPreview = nil
+        previewGap = nil
     }
 
     // Track on the panel so the gesture survives scrolling and button reuse.
@@ -373,7 +378,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if event.type == .leftMouseDown {
             guard !event.modifierFlags.contains(.control), scroll.frame.contains(point) else { return false }
             let location = list.convert(point, from: surface)
-            guard let row = buttons.first(where: { $0.number != nil && $0.frame.contains(location) }) else { return false }
+            guard let row = buttons.values.first(where: { $0.number != nil && $0.frame.contains(location) }) else { return false }
             pendingNumber = 0
             let image = row.dragImage(in: surface)
             pinPress = (row.tag, point, image.frame.origin, image)
@@ -385,6 +390,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if press.image.superview == nil && hypot(dx, dy) < 4 {
             if drop {
                 endPinDrag()
+                guard rows[press.source].frame.contains(list.convert(point, from: surface)) else { return true }
                 select(press.source)
                 performDefault()
             }
@@ -397,8 +403,8 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         }
         let location = list.convert(point, from: surface)
         guard scroll.frame.contains(point), location.y >= 0, location.y <= rows[gridCount - 1].frame.maxY else {
-            if drop { endPinDrag() } else { pinPreview = nil }
-            updateButtons()
+            previewPin(at: nil)
+            if drop { endPinDrag() }
             return true
         }
         // Positions stay fixed while the preview moves. Only a drop updates the store.
@@ -410,56 +416,87 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             pins.moveApplication(rows[press.source].entry, to: rows[target].entry)
             select(press.source, reveal: false)
             render(preserving: true)
-        } else if pinPreview?.gap != target {
-            var entries = rows.prefix(gridCount).map(\.entry)
-            let pin = entries.remove(at: press.source)
-            entries.insert(pin, at: target)
-            pinPreview = (entries, target)
-            updateButtons()
+        } else {
+            previewPin(at: target)
         }
         return true
     }
 
-    // Keep the full geometry for keyboard navigation, but only bind buttons in the viewport.
-    private func updateButtons(scrolling: Bool = false) {
+    private func previewPin(at target: Int?) {
+        guard let source = pinPress?.source, previewGap != target else { return }
+        let old = previewGap ?? source, next = target ?? source
+        previewGap = target
+        // Only slots crossed since the last pointer event change.
+        let changed = min(old, next)..<(max(old, next) + 1)
+        for position in changed.clamped(to: displayed) {
+            if let row = buttons[position] { configure(row, at: position) }
+        }
+    }
+
+    private func configure(_ row: Row, at position: Int) {
+        var item = position
+        if let source = pinPress?.source, let gap = previewGap {
+            if position == gap { item = source }
+            else if source <= position && position < gap { item += 1 }
+            else if gap < position && position <= source { item -= 1 }
+        }
+        row.isHidden = previewGap == position
+        let entry = rows[item].entry
+        let inGrid = position < gridCount
+        row.configure(entry, palette: surface.palette, pinned: inGrid || pins.contains(entry),
+                      selected: position == index, number: inGrid ? position + 1 : nil)
+    }
+
+    private func makeButton() -> Row {
+        let row = Row { [weak self] position in
+            self?.select(position)
+            self?.performDefault()
+        }
+        row.onContextMenu = { [weak self] position, event in
+            self?.select(position)
+            self?.showActions(event)
+        }
+        list.addSubview(row)
+        return row
+    }
+
+    private func visibleRange() -> Range<Int> {
+        if list.exposesAllRows { return rows.indices }
         let bounds = scroll.contentView.bounds
-        let range: Range<Int>
-        if list.exposesAllRows {
-            range = rows.indices
-        } else {
-            let first = rows.firstIndex { $0.frame.maxY > bounds.minY } ?? rows.count
-            let end = rows[first...].firstIndex { $0.frame.minY >= bounds.maxY } ?? rows.count
-            range = first..<end
+        var first = 0, end = rows.count
+        while first < end {
+            let mid = (first + end) / 2
+            if rows[mid].frame.maxY <= bounds.minY { first = mid + 1 }
+            else { end = mid }
         }
+        while end < rows.count && rows[end].frame.minY < bounds.maxY { end += 1 }
+        return first..<end
+    }
+
+    // Keep overlapping rows in place and recycle only the buttons leaving the viewport.
+    private func updateButtons(scrolling: Bool = false) {
+        let range = visibleRange()
         if scrolling && range == displayed { return }
-        displayed = range
-        while buttons.count > range.count { buttons.removeLast().removeFromSuperview() }
-        for (slot, position) in range.enumerated() {
-            if slot == buttons.count {
-                let row = Row { [weak self] position in
-                    self?.select(position)
-                    self?.performDefault()
-                }
-                row.onContextMenu = { [weak self] position, event in
-                    self?.select(position)
-                    self?.showActions(event)
-                }
-                buttons.append(row)
-                list.addSubview(row)
-            }
-            let row = buttons[slot]
-            let item = rows[position]
-            row.tag = position
-            row.frame = item.frame
-            row.isHidden = pinPreview?.gap == position
-            let entry = position < gridCount ? pinPreview?.entries[position] ?? item.entry : item.entry
-            row.configure(entry, palette: surface.palette, pinned: pins.contains(entry),
-                          selected: position == index, number: position < gridCount ? position + 1 : nil)
+        var spare: [Row] = []
+        for i in displayed.reversed() where !range.contains(i) {
+            if let row = buttons.removeValue(forKey: i) { spare.append(row) }
         }
+        for i in range {
+            if scrolling && displayed.contains(i) { continue }
+            let row = buttons[i] ?? spare.popLast() ?? makeButton()
+            if row.tag != i { row.hover = false }
+            row.tag = i
+            row.frame = rows[i].frame
+            buttons[i] = row
+            configure(row, at: i)
+        }
+        for row in spare { row.removeFromSuperview() }
+        displayed = range
     }
 
     private func select(_ position: Int, reveal: Bool = true) {
         pendingNumber = 0
+        if !layingOut && index != position { buttons[index]?.selected = false }
         index = position
         if reveal, rows.indices.contains(index) {
             var target = rows[index].frame
@@ -467,9 +504,7 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
             target.size.height += 6
             list.scrollToVisible(target)
         }
-        if !layingOut {
-            for row in buttons where row.selected != (row.tag == index) { row.selected = row.tag == index }
-        }
+        if !layingOut, let row = buttons[index], !row.selected { row.selected = true }
     }
 
     private func completeFolder(_ url: URL) {
@@ -492,8 +527,8 @@ final class Launcher: NSObject, NSTextFieldDelegate, NSWindowDelegate {
         if event.type != .keyDown && event.type != .flagsChanged { return trackPin(event) }
         if pinPress != nil && event.type == .keyDown {
             if event.keyCode == 53 {
+                previewPin(at: nil)
                 endPinDrag()
-                updateButtons()
             }
             return true
         }

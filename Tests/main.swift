@@ -7,8 +7,10 @@ precondition(!installed.all.isEmpty)
 precondition(Set(installed.all.map { $0.destination.url }).count == installed.all.count)
 let root = Search.home.path
 let sample = FileSearch.entry(path: root + "/Documents/My Report.pdf", isFolder: false, scope: .all)!
+precondition(sample.detail == "~/Documents")
 precondition(sample.destination.action == "Show in Finder")
 for path in ["/tmp/test", root + "/.hidden/test", root + "/Library/Mail/name", root + "/Test.app/Contents/foo",
+             root + "/Some/.\u{301}hidden/name.txt", root + "/Some/Tool.APP/\u{301}name.txt",
              root + "/Documents/../hidden", root + "2/test"] {
     precondition(FileSearch.entry(path: path, isFolder: false, scope: .all) == nil)
 }
@@ -32,6 +34,7 @@ func home(_ store: Pins) -> [Section] {
 }
 precondition(home(pins).isEmpty)
 let folder = FileSearch.entry(path: root + "/Fixture Folder", isFolder: true, scope: .all)!
+precondition(folder.detail == "~")
 let other = FileSearch.entry(path: root + "/Other/Fixture Folder", isFolder: true, scope: .all)!
 // A nested namesake can be the only Spotlight hit, even for an exact match.
 let nested = FileSearch.entry(path: root + "/Other/fixture folder", isFolder: true, scope: .all)!
@@ -76,6 +79,14 @@ let rankingCatalog = AppCatalog(rankedNames.reversed().map { name in
 let rankedApps = Search.sections(query: SearchQuery("vs"), scope: .apps, catalog: rankingCatalog,
                                  matches: [], pins: pins)
 precondition(rankedApps.first?.entries.map(\.name) == rankedNames)
+let decomposed = Entry("Notes 각", .file(sample.destination.url))
+let hangul = Search.sections(query: SearchQuery("각"), scope: .files, catalog: sampleCatalog,
+                             matches: [sample, decomposed], pins: pins)
+precondition(hangul.first?.entries == [decomposed])
+let samePath = ["Café", "Cafe\u{301}"].map {
+    Entry($0, .folder(URL(fileURLWithPath: root + "/" + $0, isDirectory: true)))
+}
+precondition(folderSearch(samePath, text: "\"cafe") == [samePath[0]])
 let accented = Entry("Ångström 🐢", .file(sample.destination.url))
 for term in ["angstrom", "A\u{30A}ng", "🐢"] {
     let result = Search.sections(query: SearchQuery(term), scope: .files, catalog: sampleCatalog,
@@ -120,6 +131,7 @@ let inside = SearchQuery("“my projects/Design Files/summary”")
 precondition(inside.directory == ["my projects", "Design Files"] && inside.term == "summary")
 precondition(SearchQuery("My Projects/").directory == nil)
 precondition(FolderListing.resolve("Fixtre Folder", candidates: [folder]) == folder.destination.url)
+precondition(FolderListing.resolve("Fixtre Folder", candidates: [folder, folder]) == folder.destination.url)
 precondition(FolderListing.resolve("Fixtre Folder", candidates: [folder, other]) == nil)
 precondition(FolderListing.resolve("fixture folder", candidates: [other, folder]) == folder.destination.url)
 
@@ -168,6 +180,21 @@ func checkListing() throws {
     precondition(results(browse, listing, scope: .folders) == ["Design Files"])
     precondition(results(inside, nested) == ["Summary.pdf"])
     precondition(results(browse, empty).isEmpty)
+
+    // Revalidate the destination if a folder is replaced between listing and opening.
+    let replaced = topLevel.entries.first { $0.name == "Empty" }!.destination.url
+    try manager.removeItem(at: replaced)
+    try manager.createSymbolicLink(at: replaced, withDestinationURL: design)
+    precondition(!FileSearch.isPlainFolder(replaced))
+    try manager.createDirectory(at: project.appendingPathComponent("Plugin.bundle"), withIntermediateDirectories: false)
+    let packages = try FolderListing.read(browse.directory!, home: base)
+    precondition(results(browse, packages, scope: .files) == ["Plugin.bundle", "Read me.txt"])
+    // A file-heavy listing skips bulk package metadata but must classify the same folders.
+    for i in 0..<150 { try Data().write(to: project.appendingPathComponent("Document \(i).txt")) }
+    let mostlyFiles = try FolderListing.read(browse.directory!, home: base)
+    precondition(mostlyFiles.entries.count == 153)
+    precondition(results(browse, mostlyFiles, scope: .folders) == ["Design Files"])
+    precondition(mostlyFiles.entries.contains { $0.name == "Plugin.bundle" && $0.destination.category == "File" })
 }
 try checkListing()
 let launcher = Launcher(pins: pins)
@@ -176,7 +203,7 @@ let panel = launcher.panel
 let view = panel.contentView!
 let input = view.subviews.compactMap { $0 as? NSTextField }.first!
 let scroll = view.subviews.compactMap { $0 as? NSScrollView }.first!
-func rows() -> [Row] { scroll.documentView!.subviews.compactMap { $0 as? Row } }
+func rows() -> [Row] { scroll.documentView!.subviews.compactMap { $0 as? Row }.sorted { $0.tag < $1.tag } }
 func press(_ key: UInt16, _ flags: NSEvent.ModifierFlags = [], characters: String = "") {
     let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
         windowNumber: panel.windowNumber, context: nil, characters: characters, charactersIgnoringModifiers: characters,
@@ -308,6 +335,15 @@ func checkGrid() throws {
     precondition(pins.applications(in: sampleCatalog) == order)
     mouse(.leftMouseDown, at: 0)
     mouse(.leftMouseDragged, at: 4)
+    // A rescan changing unrelated folders must not cancel an in-progress reorder.
+    func rescan(_ apps: [Entry]) {
+        panel.alphaValue = 0
+        panel.orderFront(nil)
+        launcher.setCatalog(AppCatalog(apps, homeFolders: [other]))
+        panel.orderOut(nil)
+        panel.alphaValue = 1
+    }
+    rescan(fixtures)
     mouse(.leftMouseUp, at: 5)
     var rearranged = order
     rearranged.insert(rearranged.removeFirst(), at: 5)
@@ -324,6 +360,9 @@ func checkGrid() throws {
     opened = []
     typeQuery("")
     mouse(.leftMouseDown, at: 5)
+    mouse(.leftMouseDragged, at: 2)
+    mouse(.leftMouseDragged, at: 4)
+    precondition(rows()[2].entry == rearranged[2] && rows()[4].isHidden)
     mouse(.leftMouseDragged, at: 0)
     mouse(.leftMouseUp, at: 0)
     precondition(pins.applications(in: sampleCatalog) == order)
@@ -364,6 +403,7 @@ func checkGrid() throws {
     typeQuery("")
     press(18, .command, characters: "1")
     precondition(opened.count == 1)
+    rescan(many)
     press(19, .command, characters: "2")
     precondition(opened.count == 2 && opened.last == many[11].destination.url)
     typeQuery("")
@@ -425,6 +465,10 @@ precondition(rows().first === firstButton)
 func visibleRows() -> [Row] { rows().filter { $0.frame.intersects(scroll.contentView.bounds) } }
 precondition(visibleRows().first?.entry == large.all[100])
 precondition(visibleRows().last?.entry == large.all[109])
+let retained = visibleRows()[1]
+list.scroll(NSPoint(x: 0, y: 28 + 101 * 38))
+precondition(visibleRows().first === retained && retained.entry == large.all[101])
+precondition(visibleRows().last?.entry == large.all[110])
 press(126)
 precondition(visibleRows().last?.entry == large.all.last && visibleRows().last?.selected == true)
 press(35, .command, characters: "p")

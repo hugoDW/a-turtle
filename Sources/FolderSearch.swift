@@ -15,9 +15,10 @@ struct FolderListing {
         for (index, part) in parts.enumerated() {
             try Task.checkCancellation()
             let name = Search.normalized(part)
-            guard !name.isEmpty, !name.hasPrefix("."), !name.hasSuffix(".app"),
+            guard !name.isEmpty, name.unicodeScalars.first != ".", !name.hasSuffix(".app"),
                   !(index == 0 && name == "library") else { throw Failure.unavailable }
-            let children = try visibleChildren(of: folder)
+            let children = try FileManager.default.contentsOfDirectory(at: folder,
+                includingPropertiesForKeys: [.nameKey], options: [.skipsHiddenFiles])
             let exact = try children.first {
                 try Task.checkCancellation()
                 return ($0 as NSURL).resourceValue(.nameKey) as? String == part
@@ -37,7 +38,10 @@ struct FolderListing {
             }
         }
         try Task.checkCancellation()
-        let children = try visibleChildren(of: folder)
+        var keys: [URLResourceKey] = [.nameKey, .fileResourceTypeKey]
+        if prefetchPackages(in: folder) { keys.append(.isPackageKey) }
+        let children = try FileManager.default.contentsOfDirectory(at: folder,
+            includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
         // The parent was validated above. Only the child's name varies within this listing.
         let detail = (folder.path as NSString).abbreviatingWithTildeInPath
         var entries: [Entry] = []
@@ -48,10 +52,10 @@ struct FolderListing {
             guard let kind = resource.resourceValue(.fileResourceTypeKey) as? URLFileResourceType,
                   kind != .symbolicLink, kind != .unknown,
                   let name = resource.resourceValue(.nameKey) as? String,
-                  !name.hasPrefix("."), !name.lowercased().hasSuffix(".app"),
+                  name.unicodeScalars.first != ".", !name.lowercased().hasSuffix(".app"),
                   !(parts.isEmpty && name == "Library") else { continue }
 
-            // Ask about packages only for directories. Packages are revealed like regular files.
+            // Packages are revealed like regular files.
             let isFolder = kind == .directory && resource.resourceValue(.isPackageKey) as? Bool == false
             if url.hasDirectoryPath != isFolder {
                 url = URL(fileURLWithPath: url.path, isDirectory: isFolder)
@@ -64,29 +68,41 @@ struct FolderListing {
         return FolderListing(url: folder, entries: entries)
     }
 
-    private static func visibleChildren(of folder: URL) throws -> [URL] {
-        try FileManager.default.contentsOfDirectory(at: folder,
-            includingPropertiesForKeys: [.nameKey, .fileResourceTypeKey], options: [.skipsHiddenFiles])
+    // Prefetching package metadata pays off above roughly 10% directories. Sample
+    // file types only to choose the cheaper scan. The listing still validates every item.
+    private static func prefetchPackages(in folder: URL) -> Bool {
+        guard let stream = opendir(folder.path) else { return true }
+        defer { closedir(stream) }
+        var directories = 0
+        for _ in 0..<128 {
+            // Small listings often include just the two directory entries for . and ..
+            guard let item = readdir(stream) else { return directories > 2 }
+            if item.pointee.d_type == DT_DIR { directories += 1 }
+            if directories >= 10 { return true }
+        }
+        return false
     }
 
     // Prefer exact names, even deep in the index. Only correct an unambiguous single edit.
     static func resolve(_ name: String, candidates: [Entry]) -> URL? {
         let term = Search.normalized(name)
         let folders = candidates.filter { if case .folder = $0.destination { return true }; return false }
-        let exact = folders.filter { $0.normalizedName == term }
-        if let match = exact.min(by: { $0.destination.url.pathComponents.count < $1.destination.url.pathComponents.count }) {
-            return match.destination.url
-        }
+        let exact = folders.lazy.filter { $0.normalizedName == term }
+            .map { (url: $0.destination.url, depth: $0.destination.url.pathComponents.count) }
+        if let match = exact.min(by: { $0.depth < $1.depth }) { return match.url }
         guard term.count >= 4 else { return nil }
-        let nearby = Set(folders.compactMap { item -> URL? in
+        var nearby: URL?
+        for item in folders {
             let other = item.normalizedName
-            guard abs(other.count - term.count) <= 1 else { return nil }
+            guard abs(other.count - term.count) <= 1 else { continue }
             let prefix = zip(term, other).prefix { $0 == $1 }.count
             let left = term.dropFirst(prefix), right = other.dropFirst(prefix)
-            return left.dropFirst(left.count >= right.count ? 1 : 0) ==
-                   right.dropFirst(right.count >= left.count ? 1 : 0) ? item.destination.url : nil
-        })
-        return nearby.count == 1 ? nearby.first : nil
+            guard left.dropFirst(left.count >= right.count ? 1 : 0) ==
+                  right.dropFirst(right.count >= left.count ? 1 : 0) else { continue }
+            if let nearby, nearby != item.destination.url { return nil }
+            nearby = item.destination.url
+        }
+        return nearby
     }
 }
 

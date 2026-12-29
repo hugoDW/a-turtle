@@ -16,55 +16,52 @@ struct AppCatalog {
     static func load() -> AppCatalog {
         let manager = FileManager.default
         let workspace = NSWorkspace.shared
-        var seen = Set<String>()
-        var candidates: [URL] = []
+        let ownID = Bundle.main.bundleIdentifier
 
-        func add(_ candidate: URL) {
+        func inspect(_ candidate: URL) -> Entry? {
             let url = candidate.resolvingSymlinksInPath()
-            if seen.insert(url.path).inserted { candidates.append(url) }
+            guard (try? url.resourceValues(forKeys: [.isApplicationKey]))?.isApplication == true,
+                  let bundle = Bundle(url: url), bundle.executableURL != nil,
+                  bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool != true else { return nil }
+            if let ownID, bundle.bundleIdentifier == ownID { return nil }
+            return Entry(url.deletingPathExtension().lastPathComponent, .application(url))
         }
 
-        func collect(_ folder: URL, depth: Int) {
-            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]
-            // Only non-app candidates need directory metadata for recursion.
-            guard let urls = try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [],
-                                                            options: [.skipsHiddenFiles]) else { return }
-            for url in urls {
-                if url.pathExtension.lowercased() == "app" {
-                    add(url)
-                } else if depth > 0, let info = try? url.resourceValues(forKeys: keys),
-                          info.isDirectory == true, info.isSymbolicLink != true, info.isPackage != true {
-                    collect(url, depth: depth - 1)
-                }
+        func children(_ folder: URL) -> [URL] {
+            (try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [],
+                                              options: [.skipsHiddenFiles])) ?? []
+        }
+
+        func collect(_ url: URL, depth: Int, into apps: inout [Entry]) {
+            if url.pathExtension.lowercased() == "app" {
+                if let app = inspect(url) { apps.append(app) }
+            } else if depth > 0, FileSearch.isPlainFolder(url) {
+                for child in children(url) { collect(child, depth: depth - 1, into: &apps) }
             }
         }
 
-        if let fileManager = workspace.urlForApplication(toOpen: manager.homeDirectoryForCurrentUser) {
-            add(fileManager)
-        }
+        // Scan independent top-level items in parallel, retaining discovery order for ties.
         let domains: FileManager.SearchPathDomainMask = [.userDomainMask, .localDomainMask, .systemDomainMask]
-        for folder in manager.urls(for: .applicationDirectory, in: domains) {
-            collect(folder, depth: 2)
+        let roots = manager.urls(for: .applicationDirectory, in: domains).flatMap(children)
+        let indexed = OSAllocatedUnfairLock(initialState: [[Entry]](repeating: [], count: roots.count))
+        DispatchQueue.concurrentPerform(iterations: roots.count) { i in
+            var apps: [Entry] = []
+            collect(roots[i], depth: 2, into: &apps)
+            if !apps.isEmpty { indexed.withLock { [apps] in $0[i] = apps } }
         }
 
-        // Inspect bundles concurrently, retaining discovery order for equally named apps.
-        let ownID = Bundle.main.bundleIdentifier
-        let urls = candidates
-        let indexed = OSAllocatedUnfairLock(initialState: [Entry?](repeating: nil, count: urls.count))
-        DispatchQueue.concurrentPerform(iterations: urls.count) { i in
-            let url = urls[i]
-            guard (try? url.resourceValues(forKeys: [.isApplicationKey]))?.isApplication == true,
-                  let bundle = Bundle(url: url), bundle.executableURL != nil,
-                  bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool != true else { return }
-            if let ownID, bundle.bundleIdentifier == ownID { return }
-            let app = Entry(url.deletingPathExtension().lastPathComponent, .application(url))
-            indexed.withLock { $0[i] = app }
+        var results: [Entry] = []
+        if let fileManager = workspace.urlForApplication(toOpen: Search.home).flatMap(inspect) {
+            results.append(fileManager)
         }
-        let results = indexed.withLock { $0.compactMap { $0 } }
+        let groups = indexed.withLock { $0 }
+        for apps in groups { results.append(contentsOf: apps) }
+        var seen = Set<String>()
+        results.removeAll { !seen.insert($0.destination.url.path).inserted }
 
-        // Spotlight can omit top-level folders. Check just the home directory on this background scan.
-        let children = (try? manager.contentsOfDirectory(at: Search.home,
+        // Spotlight can omit top-level folders. Check only the home directory here.
+        let home = (try? manager.contentsOfDirectory(at: Search.home,
             includingPropertiesForKeys: Array(FileSearch.folderKeys), options: [.skipsHiddenFiles])) ?? []
-        return AppCatalog(results, homeFolders: FileSearch.homeFolders(in: children))
+        return AppCatalog(results, homeFolders: FileSearch.homeFolders(in: home))
     }
 }
